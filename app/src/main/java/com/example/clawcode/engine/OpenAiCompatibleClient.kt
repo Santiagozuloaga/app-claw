@@ -2,6 +2,8 @@ package com.example.clawcode.engine
 
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +29,42 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 private val OPENAI_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+internal fun origenHttpNormalizado(url: String): String? = runCatching {
+    val uri = URI(url.trim())
+    val esquema = uri.scheme?.lowercase(Locale.ROOT) ?: return@runCatching null
+    val host = uri.host?.lowercase(Locale.ROOT) ?: return@runCatching null
+    if (esquema != "http" && esquema != "https") return@runCatching null
+    val puerto = when (uri.port) {
+        -1 -> if (esquema == "https") 443 else 80
+        in 1..65535 -> uri.port
+        else -> return@runCatching null
+    }
+    "$esquema://$host:$puerto"
+}.getOrNull()
+
+internal fun mismoOrigenHttp(primero: String, segundo: String): Boolean {
+    val origenPrimero = origenHttpNormalizado(primero)
+    val origenSegundo = origenHttpNormalizado(segundo)
+    return origenPrimero != null && origenPrimero == origenSegundo
+}
+
+/**
+ * Ruta de un recurso en un endpoint compatible con OpenAI.
+ *
+ * No todos los proveedores versionan igual: Groq (`.../openai`) y NVIDIA (`...`) esperan
+ * `/v1/chat/completions`, pero Gemini ya versiona su base (`.../v1beta/openai`) y su ruta real es
+ * `.../v1beta/openai/chat/completions`. Añadir `/v1` a ciegas rompe el segundo caso; no añadirlo
+ * rompe los otros dos. La regla mira los segmentos de la ruta: si ya hay un segmento `v1` o
+ * `v1beta`, la base está versionada y no se repite el prefijo.
+ */
+internal fun rutaOpenAi(hostUrl: String, recurso: String): String {
+    val base = hostUrl.trim().trimEnd('/')
+    val yaVersionada = runCatching {
+        java.net.URI(base).path.orEmpty().split('/').any { it == "v1" || it == "v1beta" }
+    }.getOrDefault(false)
+    return if (yaVersionada) "$base/$recurso" else "$base/v1/$recurso"
+}
+
 /** Error del proveedor compatible con OpenAI. Se propaga a la consola con la causa real. */
 class OpenAiInferenceException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
@@ -47,7 +85,8 @@ class OpenAiInferenceException(message: String, cause: Throwable? = null) : Exce
 class OpenAiCompatibleClient(
     private val apiKey: String = "",
     private val connectTimeoutSeconds: Long = 10,
-    private val readTimeoutSeconds: Long = 240
+    private val readTimeoutSeconds: Long = 240,
+    private val apiKeyHostUrl: String? = null
 ) : ProveedorInferencia {
 
     override val nombre: String = "openai-compatible"
@@ -64,8 +103,12 @@ class OpenAiCompatibleClient(
             .build()
     }
 
-    private fun cabeceraAuth(builder: Request.Builder): Request.Builder =
-        if (apiKey.isBlank()) builder else builder.header("Authorization", "Bearer $apiKey")
+    private fun cabeceraAuth(builder: Request.Builder, url: String): Request.Builder =
+        if (apiKey.isBlank() || (apiKeyHostUrl != null && !mismoOrigenHttp(apiKeyHostUrl, url))) {
+            builder
+        } else {
+            builder.header("Authorization", "Bearer $apiKey")
+        }
 
     override suspend fun chat(
         request: OllamaChatRequest,
@@ -122,12 +165,13 @@ class OpenAiCompatibleClient(
             }
         }
 
-        val url = request.hostUrl.trim().trimEnd('/') + "/v1/chat/completions"
+        val url = rutaOpenAi(request.hostUrl, "chat/completions")
         val httpRequest = cabeceraAuth(
             Request.Builder()
                 .url(url)
                 .header("Accept", "text/event-stream, application/json")
-                .post(payload.toString().toRequestBody(OPENAI_JSON_MEDIA))
+                .post(payload.toString().toRequestBody(OPENAI_JSON_MEDIA)),
+            url
         ).build()
 
         val startedAt = System.currentTimeMillis()
@@ -204,16 +248,20 @@ class OpenAiCompatibleClient(
             completionTokens = completionTokens,
             tokensPerSecond = tokensPorSegundo,
             latencyMs = latencyMs,
-            stopReason = fin.ifBlank { "stop" }
+            // Fijarlo en "stop" cuando el servidor nunca envió finish_reason era afirmar un cierre
+            // limpio que no se midió: "[DONE]" no trae motivo, y sin ese campo no hay forma de
+            // saber si la generación terminó por contrato, por longitud máxima o truncada.
+            stopReason = fin.ifBlank { "sin informar el proveedor" }
         )
     }
 
     override suspend fun listCompletionModels(hostUrl: String): Result<List<OllamaModelInfo>> =
         withContext(Dispatchers.IO) {
             try {
-                val url = hostUrl.trim().trimEnd('/') + "/v1/models"
+                val url = rutaOpenAi(hostUrl, "models")
                 val httpRequest = cabeceraAuth(
-                    Request.Builder().url(url).header("Accept", "application/json")
+                    Request.Builder().url(url).header("Accept", "application/json"),
+                    url
                 ).build()
 
                 httpClient.newCall(httpRequest).execute().use { response ->
@@ -224,7 +272,7 @@ class OpenAiCompatibleClient(
                     val raiz = json.parseToJsonElement(cuerpo).jsonObject
                     val datos = (raiz["data"] ?: raiz["models"]) as? JsonArray
                         ?: throw OpenAiInferenceException(
-                            "La respuesta de /v1/models no trae una lista de modelos reconocible."
+                            "La respuesta del catálogo no trae una lista de modelos reconocible."
                         )
 
                     val modelos = datos.mapNotNull { elemento ->
@@ -245,7 +293,7 @@ class OpenAiCompatibleClient(
                     }
                     if (modelos.isEmpty()) {
                         throw OpenAiInferenceException(
-                            "El proveedor respondió a /v1/models con una lista vacía."
+                            "El proveedor respondió al catálogo con una lista vacía."
                         )
                     }
                     Result.success(modelos)

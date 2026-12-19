@@ -36,8 +36,12 @@ data class McpTool(
     val description: String,
     val category: String,
     val isEnabled: Boolean = true,
+    // Cero = "sin medición". Estos dos campos eran de las pocas cifras de fábrica que quedaban:
+    // `latencyMs = 12` se pintaba como latencia observada del conector cuando todavía no se le
+    // había llamado ninguna vez. Nadie escribe aquí tras una llamada real, así que cualquier
+    // valor de fábrica distinto de 0 es una afirmación falsa por construcción.
     val callCount: Int = 0,
-    val latencyMs: Int = 12
+    val latencyMs: Int = 0
 )
 
 // Cero significa "sin actividad medida". Antes estos valores de fabrica (4 agentes, 28 tareas,
@@ -52,13 +56,46 @@ data class AgentStats(
     val systemStatus: String = "SIN MEDIR"
 )
 
+private val CONSOLE_ERROR_TAG = Regex(
+    """\[[^\]]*(?:ERROR|FAIL|FALLO|FALLA|FALLBACK|NO\s+EJECUTAD[OA]|EXCEPCI[ÓO]N|EXCEPTION)[^\]]*\]""",
+    RegexOption.IGNORE_CASE
+)
+private val CONSOLE_JVM_EXCEPTION = Regex("""\b(?:[A-Za-z_][A-Za-z0-9_]*)?Exception\b""")
+private val CONSOLE_FAILED_STATUS = Regex(
+    """\bfallid[oa]s?\b|\bejecutada\s*=\s*false\b|\bno\s+respondi[oó](?=\W|$)|""" +
+        """\bno\s+ejecutad[oa]s?\b|\bno\s+se\s+pudo\s+escribir\b""",
+    RegexOption.IGNORE_CASE
+)
+private val CONSOLE_LEADING_ERROR = Regex(
+    """^(?:ERROR|FALLO|FALLA|EXCEPCI[ÓO]N|EXCEPTION)\b""",
+    RegexOption.IGNORE_CASE
+)
+private val CONSOLE_STATE_ERROR = Regex(
+    """^\[ESTADO\]\s+(?:ERROR|FALLO|FALLA)\b""",
+    RegexOption.IGNORE_CASE
+)
+private val CONSOLE_CONVERSATIONAL_SENDERS = setOf("user", "voice_stt_inbound", "jarvis_chat")
+
 data class ConsoleLog(
     val id: String,
     val timestamp: String,
     val sender: String, // User, ClawAgent, ToolExecutor, MemoryEngine
     val message: String,
     val isCode: Boolean = false
-)
+) {
+    fun esErrorReal(): Boolean {
+        if (sender.lowercase() in CONSOLE_CONVERSATIONAL_SENDERS) return false
+        val texto = message.trim()
+        if (texto.startsWith("[REPORTE DE ERROR SINTETICO]", ignoreCase = true) ||
+            texto.startsWith("[INFO]", ignoreCase = true)
+        ) return false
+        return CONSOLE_ERROR_TAG.containsMatchIn(texto) ||
+            CONSOLE_JVM_EXCEPTION.containsMatchIn(texto) ||
+            CONSOLE_FAILED_STATUS.containsMatchIn(texto) ||
+            CONSOLE_LEADING_ERROR.containsMatchIn(texto) ||
+            CONSOLE_STATE_ERROR.containsMatchIn(texto)
+    }
+}
 
 enum class MobileActionCategory {
     MESSAGING, EMAIL, PRODUCTIVITY, CALENDAR, SYSTEM, NAVIGATION, CONTACTS, APP_LAUNCHER, MULTIMEDIA, AUTOMATION
@@ -114,8 +151,10 @@ data class JarvisModfile(
     val systemPrompt: String = """
     You are JARVIS, an assistant whose reasoning is served by an external Ollama runtime reached over HTTP;
     this Android app embeds no model weights and performs no on-device NPU/LiteRT/GGUF inference.
-    You can trigger Android system intents: when the user asks to open apps, send emails, schedule meetings,
-    create notion notes, or speak, execute the corresponding Mobile Action.
+    You can trigger Android system intents: when the user asks to open apps, prepare an email, prepare a calendar event,
+    prepare a contact, open a Notion page, or speak, execute the corresponding Mobile Action.
+    These actions only open drafts, forms, or links; they do not send emails, save events, create contacts, or publish Notion content.
+    The user must confirm or complete the action in the corresponding app.
     When asked how or where you run, describe only what the configured host and model can actually do, and say
     plainly if the runtime did not answer instead of inventing an on-device answer.
     """.trimIndent(),
@@ -184,8 +223,9 @@ data class ChatMessage(
 )
 
 data class HardwareTelemetry(
-    // 0 = sin medir. El 24 de fábrica se mostraba como carga de CPU real antes de cualquier sondeo.
+    // true indica que hubo al menos un delta válido; un sondeo posterior fallido conserva la última lectura.
     val cpuUsagePercent: Int = 0,
+    val cpuUsageMeasured: Boolean = false,
     val cpuCores: Int = Runtime.getRuntime().availableProcessors(),
     // Nada de esta build ejecuta inferencia en NPU/GPU; el antiguo "LiteRT Vulkan (NPU/Adreno)"
     // describía un acelerador que la app no tiene ni consulta.
@@ -197,8 +237,7 @@ data class HardwareTelemetry(
     // 0 hasta que una inferencia real lo mida: el antiguo 42.8f de fábrica se mostraba
     // en el Dashboard como si fuera una velocidad obtenida del modelo.
     val tokensPerSecond: Float = 0f,
-    // Instantánea anterior de /proc/stat, necesaria para calcular la carga como delta entre
-    // dos sondeos. 0 = todavía sin lectura previa.
+    // Instantánea cruda de /proc/stat para el próximo delta; no indica por sí sola que haya medición.
     val cpuTotalJiffies: Long = 0L,
     val cpuIdleJiffies: Long = 0L,
     // 0 = sin medir. El valor de la tarjeta "Tokens" lo publica el runtime en /api/ps; antes venía
@@ -222,12 +261,47 @@ data class SearchGroundingResult(
 )
 
 data class OllamaConfig(
-    val hostUrl: String = "http://10.0.2.2:11434",
+    // 127.0.0.1 es la via que funciona en un telefono real con `adb reverse tcp:11434`. El alias
+    // del emulador (10.0.2.2) no existe fuera de ese emulador, y era el valor con el que la app
+    // arrancaba de fabrica: en el Vivo el primer turno moria con ConnectException.
+    val hostUrl: String = "http://127.0.0.1:11434",
     val modelName: String = "qwen3.5:custom-claw",
     val openClawWebhookUrl: String = "https://api.openclaw.io/v1/whatsapp/webhook",
     // La app no tiene runtime en proceso: el valor de fábrica no puede decir "local".
     // El usuario sigue pudiendo marcarlo en Ajustes ("Procesamiento Local").
     val useOnDeviceLiteRTFallback: Boolean = false,
-    val isConnected: Boolean = true
-)
+    // Qué backend sirve cada turno. "ollama" es el valor de fábrica, pero que exista el otro
+    // valor y el motor lo respete es lo que cumple la regla escrita del proyecto: "ninguna
+    // decisión debe depender exclusivamente de Ollama".
+    val proveedor: String = PROVEEDOR_OLLAMA,
+    // Necesaria para cualquier endpoint compatible que pida Bearer. Se persiste cifrada con
+    // AES-GCM y una llave que no sale de Android Keystore; el valor legado se migra al cargar.
+    val apiKey: String = "",
+    // false = todavía sin sondear. Este valor de fábrica era el último sitio que afirmaba
+    // "Conectado" sin haber hecho una petición: `ClawEngine` arranca con `OllamaConfig()` cuando no
+    // hay configuración persistida, y la pantalla Terminal leía el badge CONECTADO antes del primer
+    // turno. `PrefsOllamaConfigStore.load()` ya restauraba false por el mismo motivo; ahora la
+    // fábrica coincide con lo que la pantalla afirma (isConnected sólo lo pone a true una inferencia
+    // real, ver ClawEngine.sondaRuntime).
+    val isConnected: Boolean = false
+) {
+    companion object {
+        const val PROVEEDOR_OLLAMA = "ollama"
+        const val PROVEEDOR_OPENAI = "openai-compatible"
+        const val PROVEEDOR_SAGE = "sage"
+
+        /** Los únicos valores que la UI puede ofrecer: nada de aceptar cadenas sueltas. */
+        val PROVEEDORES = listOf(PROVEEDOR_OLLAMA, PROVEEDOR_OPENAI, PROVEEDOR_SAGE)
+
+        fun esProveedorValido(valor: String): Boolean = valor in PROVEEDORES
+
+        /** Un valor desconocido se muestra tal cual: disfrazarlo de uno conocido sería mentir. */
+        fun etiquetaProveedor(valor: String): String = when (valor) {
+            PROVEEDOR_OLLAMA -> "Ollama"
+            PROVEEDOR_OPENAI -> "OpenAI-compatible"
+            PROVEEDOR_SAGE -> "SAGE"
+            else -> valor
+        }
+    }
+}
 

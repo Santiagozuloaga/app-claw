@@ -71,7 +71,7 @@ fun getDynamicThemePalette(
     val thermalWarningText = when {
         temperatureC >= 42.0f -> {
             basePrimary = RedError
-            "ALERTA TÉRMICA SOBRECALENTAMIENTO (${"%.1f".format(temperatureC)}°C) - FRENO TÉRMICO ACTIVO"
+            "ALERTA TÉRMICA SOBRECALENTAMIENTO (${"%.1f".format(temperatureC)}°C) - SÓLO CAMBIO DE TEMA; NO LIMITA LA EJECUCIÓN"
         }
         temperatureC >= 35.0f -> {
             if (useAutoDynamicTheme) baseSecondary = WarningAmber

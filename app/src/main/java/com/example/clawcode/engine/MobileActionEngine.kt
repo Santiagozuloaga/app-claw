@@ -21,6 +21,11 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
 
+    // Lo registra la pantalla con su propio ActivityResultLauncher. El motor no puede lanzar la
+    // cámara por su cuenta: context.startActivity() con ACTION_IMAGE_CAPTURE se rechaza cuando la
+    // app declara CAMERA sin tenerla concedida.
+    var lanzadorCaptura: (() -> Unit)? = null
+
     init {
         try {
             tts = TextToSpeech(context, this)
@@ -58,8 +63,17 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
     private fun leerVozGuardada(): String? =
         runCatching { prefsVoz().getString("voz_preferida", null) }.getOrNull()
 
+    /**
+     * El `runCatching` de antes se tragaba en silencio cualquier fallo de las preferencias: la
+     * pantalla confirmaba "voz guardada" y al reiniciar volvía la voz automática. Se guarda el
+     * motivo y se publica en [estadoVoz], que es de donde sale el texto que ve el usuario.
+     */
+    private var falloGuardadoVoz: String? = null
+
     private fun guardarVoz(nombre: String?) {
-        runCatching { prefsVoz().edit().putString("voz_preferida", nombre).apply() }
+        falloGuardadoVoz = runCatching {
+            prefsVoz().edit().putString("voz_preferida", nombre).apply()
+        }.exceptionOrNull()?.let { "${it.javaClass.simpleName}: ${it.message ?: "sin mensaje"}" }
     }
 
     /**
@@ -93,7 +107,11 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
         val sintetizador = runCatching { android.provider.Settings.Secure.getString(
             context.contentResolver, "tts_default_synth")?.split("/")?.firstOrNull() }.getOrNull()
         val motor = sintetizador ?: "motor del sistema"
-        return "$motor · $idiomaActivo · voz: ${vozActiva ?: "la por defecto del sistema"}"
+        return "$motor · $idiomaActivo · voz: ${vozActiva ?: "la por defecto del sistema"}" +
+            // Sin este aviso la pantalla diría "voz guardada" sobre una escritura que falló.
+            falloGuardadoVoz?.let {
+                " · [NO GUARDADA] la preferencia no quedó en el almacén ($it) y se perderá al reiniciar"
+            }.orEmpty()
     }
 
     data class OpcionVoz(val nombre: String, val calidad: Int, val requiereRed: Boolean, val idioma: String)
@@ -105,7 +123,11 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
             ?.sortedWith(compareByDescending<OpcionVoz> { it.calidad }.thenBy { it.nombre })
             .orEmpty()
 
-    /** Devuelve false si la voz pedida no existe en este motor: no se guarda una opción fantasma. */
+    /**
+     * Devuelve false si la voz pedida no existe en este motor: no se guarda una opción fantasma.
+     * `true` significa que la voz quedó aplicada EN ESTA SESIÓN; si además no pudo escribirse en
+     * las preferencias, [estadoVoz] lo dice en lugar de dar la guarda por hecha.
+     */
     fun aplicarVoz(nombre: String?): Boolean {
         val pedida = nombre?.takeIf { it.isNotBlank() }
         val existe = pedida == null ||
@@ -270,7 +292,13 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
             id = "act_whatsapp",
             name = "send_whatsapp_openclaw",
             category = MobileActionCategory.MESSAGING,
-            description = "Envía o redacta mensaje de WhatsApp a través del puente OpenClaw / WhatsApp Webhook.",
+            // "Envía … a través del puente OpenClaw / WhatsApp Webhook" prometía dos cosas que no
+            // existen: ningún mensaje sale solo del teléfono y el webhook no interviene en esta
+            // ruta. Lo real es un ACTION_VIEW que abre WhatsApp con el texto ya redactado.
+            description = "Abre WhatsApp con el mensaje ya redactado para ese contacto (Intent ACTION_VIEW " +
+                "a api.whatsapp.com). El mensaje NO se envía solo: queda en la pantalla de redacción " +
+                "y lo manda el usuario. El puente OpenClaw / WhatsApp Webhook no participa: esta build " +
+                "no abre ninguna conexión con ese webhook.",
             sampleUtterance = "Mándale un WhatsApp a Maria diciendo que la reunión se posterga 10 mins",
             functionSchemaJson = """
             {
@@ -278,7 +306,7 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
               "parameters": {
                 "phone_or_contact": "STRING",
                 "message": "STRING",
-                "via_openclaw_webhook": true
+                "via_openclaw_webhook": false
               }
             }
             """.trimIndent(),
@@ -499,8 +527,13 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     context.startActivity(intent)
-                    speak("Enviando mensaje de WhatsApp a $contact")
-                    Pair(true, "WhatsApp / OpenClaw intent launched for $contact")
+                    speak("Abriendo WhatsApp con el mensaje redactado para $contact")
+                    Pair(
+                        true,
+                        "Se abrió WhatsApp con el mensaje redactado para $contact. El mensaje NO está " +
+                            "enviado: lo tiene que confirmar el usuario, y ningún webhook de OpenClaw " +
+                            "interviene en esta ruta."
+                    )
                 }
 
                 "open_spotify_media" -> {
@@ -542,8 +575,11 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     context.startActivity(intent)
-                    speak("Creando evento $title en tu calendario")
-                    Pair(true, "Calendar insert event launched '$title'")
+                    // ACTION_INSERT abre el formulario de evento nuevo prellenado: el evento no
+                    // existe hasta que el usuario pulsa guardar, así que la voz no lo da por creado.
+                    speak("Abriendo el calendario con el evento $title escrito. Pulsa guardar para crearlo.")
+                    Pair(true, "Formulario de evento nuevo abierto en el calendario con '$title' prellenado " +
+                        "(el evento no queda creado hasta que el usuario lo guarda).")
                 }
 
                 "show_map_location" -> {
@@ -627,19 +663,27 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
                 }
 
                 "take_photo_camera" -> {
-                    val cameraModule = CameraModule(context)
-                    val intent = cameraModule.createCaptureIntent()
-                    context.startActivity(intent)
-                    val permisoConcedido = cameraModule.hasCameraPermission()
-                    speak("Abriendo la cámara del dispositivo")
-                    Pair(
-                        true,
-                        if (permisoConcedido) {
-                            "Intent de captura enviado a la app de cámara, con permiso de cámara ya concedido."
-                        } else {
-                            "Intent de captura enviado a la app de cámara; este módulo aún no tiene el permiso de cámara concedido."
-                        }
-                    )
+                    // TakePicturePreview abre la app de cámara del sistema y devuelve una miniatura; no concede CAMERA.
+                    val lanzador = lanzadorCaptura
+                    if (lanzador == null) {
+                        speak("No hay lanzador de captura en esta pantalla")
+                        Pair(
+                            false,
+                            "Acción de cámara no iniciada: esta ruta no tiene registrado el " +
+                                "ActivityResultLauncher de la pantalla, así que nadie puede abrir " +
+                                "la cámara del sistema."
+                        )
+                    } else {
+                        lanzador()
+                        speak("Abriendo la cámara del sistema")
+                        Pair(
+                            true,
+                            "Se pidió al sistema la captura por su propio contrato de cámara. " +
+                                "El resultado llega como mensaje nuevo de esta conversación, con " +
+                                "la ruta y los bytes reales del fichero si la foto se guarda. " +
+                                "Ninguna imagen se analiza ni se convierte a texto: no hay motor OCR."
+                        )
+                    }
                 }
 
                 "scan_image_ocr" -> {
@@ -693,9 +737,12 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
     }
 
     /**
-     * Parses natural language into function call JSON structure (FunctionGemma / Qwen 3.5 simulator)
+     * Heurística en español que mapea la frase del usuario a una acción del catálogo: palabras
+     * clave y unas cuantas regex. NO hay ningún modelo detrás: el KDoc anterior prometía una
+     * "FunctionGemma / Qwen 3.5 simulator" y en esta build no se carga ningún modelo en el proceso,
+     * así que quien interpreta es este `when`. Si la frase no cae en ninguna rama devuelve acción
+     * vacía y el turno se manda tal cual al runtime HTTP configurado.
      */
-    // replaced function
     fun parseNaturalLanguageToFunctionCall(prompt: String): Pair<String, Map<String, String>> {
         val lower = prompt.lowercase()
         return when {
@@ -750,7 +797,10 @@ class MobileActionEngine(private val context: Context) : TextToSpeech.OnInitList
             lower.contains("calendario") || lower.contains("evento") || lower.contains("reunión") || lower.contains("almuerzo") -> {
                 Pair(
                     "create_calendar_event",
-                    mapOf("title" to prompt, "description" to "Creado por CLAW", "location" to "Oficina / Remoto")
+                    // "Oficina / Remoto" se escribía como ubicación que el usuario nunca dijo: el
+                    // formulario del calendario la mostraba como si fuera su pedido. Sin ubicación
+                    // en la frase, el campo queda vacío.
+                    mapOf("title" to prompt, "description" to "Creado por CLAW")
                 )
             }
             lower.contains("contacto") || lower.contains("agrega a") || lower.contains("guarda a") -> {

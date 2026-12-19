@@ -5,8 +5,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -34,7 +36,16 @@ fun SystemPerformanceReportScreen(
     val hardware = viewModel?.hardwareTelemetry?.collectAsState()?.value
         ?: com.example.clawcode.data.model.HardwareTelemetry()
 
-    var crashLogs by remember { mutableStateOf(ClawApplication.getCrashLogs(context)) }
+    // El registro de cierres se leia con File.readText() dentro de la composicion y sin limite de
+    // tamano: un log grande congelaba la pantalla. Ahora se carga en IO y la tarjeta dice que esta
+    // leyendo hasta que llega.
+    var crashLogs by remember { mutableStateOf("Leyendo el registro de cierres…") }
+    val crashLogsScrollState = rememberScrollState()
+    LaunchedEffect(context) {
+        crashLogs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            ClawApplication.getCrashLogs(context)
+        }
+    }
     var stressTestResult by remember { mutableStateOf<String?>(null) }
 
     // Memory status calculation
@@ -58,8 +69,8 @@ fun SystemPerformanceReportScreen(
         "sin medir • %d Cores".format(hardware.cpuCores)
     }
 
-    // El 0 de cpuUsagePercent y el -1 de batería también son centinelas de "sin medir".
-    val sinLecturas = measuredRamPercent == null && batteryTemp < 0f && hardware.cpuUsagePercent == 0
+    // cpuUsageMeasured distingue una CPU realmente al 0 % de la ausencia de un delta válido.
+    val sinLecturas = measuredRamPercent == null && batteryTemp < 0f && !hardware.cpuUsageMeasured
 
     LazyColumn(
         modifier = Modifier
@@ -193,7 +204,7 @@ fun SystemPerformanceReportScreen(
                     Text(
                         text = when {
                             isHighMemoryPressure ->
-                                "⚠️ Presión de memoria según el sondeo: la app ocupa una fracción alta de la RAM y Android puede cerrar el proceso en segundo plano. Nota: 'Limpiar Caché' en Ajustes borra archivos de disco, no libera RAM."
+                                "⚠️ Presión de memoria según el sondeo: el dispositivo va justo de RAM (lectura global del equipo, no el consumo de esta app) y Android puede cerrar el proceso en segundo plano. Nota: 'Limpiar Caché' en Ajustes borra archivos de disco, no libera RAM."
                             measuredRamPercent == null ->
                                 "SIN MEDIR: el sondeo de ActivityManager todavía no ha devuelto RAM usada ni total en esta sesión, así que no hay margen que evaluar."
                             else ->
@@ -258,8 +269,7 @@ fun SystemPerformanceReportScreen(
                         )
                         MetricMiniBox(
                             label = "Carga CPU",
-                            // cpuUsagePercent = 0 significa que aún no hay dos lecturas de /proc/stat.
-                            value = if (hardware.cpuUsagePercent > 0) "${hardware.cpuUsagePercent}%" else "sin medir",
+                            value = if (hardware.cpuUsageMeasured) "${hardware.cpuUsagePercent}%" else "sin medir",
                             icon = Icons.Default.Speed,
                             color = NeonTeal
                         )
@@ -296,7 +306,7 @@ fun SystemPerformanceReportScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "MÉTRICAS REALES DEL ÚLTIMO TURNO",
+                                text = "MÉTRICAS MEDIDAS DISPONIBLES",
                                 color = TextPrimary,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp
@@ -309,16 +319,17 @@ fun SystemPerformanceReportScreen(
                                 // ya tenga en HardwareTelemetry. Sin ningún turno enviado no hay latencia,
                                 // throughput ni pico de RAM, así que se dice en lugar de inventarlos.
                                 val measuredTps = hardware.tokensPerSecond
-                                stressTestResult = if (measuredTps > 0f) {
-                                    "Vuelco de telemetría medida:\n" +
-                                            " • Throughput del último turno: ${"%.2f".format(measuredTps)} t/s (lo publica el runtime HTTP; ningún modelo corre en el teléfono)\n" +
-                                            " • Latencia del turno: sin medir (HardwareTelemetry no guarda latencia; sólo la consola del cliente Ollama la imprime)\n" +
-                                            " • RAM usada: ${if (ramUsed > 0f) "%.2f GB".format(ramUsed) else "sin medir"}\n" +
-                                            " • Acelerador: ${hardware.npuGpuAccelerator}\n" +
-                                            " • No se ha ejecutado ninguna prueba de estrés: no hay rango operativo que calificar."
+                                val throughput = if (measuredTps > 0f) {
+                                    "${"%.2f".format(measuredTps)} t/s (lo publica el runtime HTTP; ningún modelo corre en el teléfono)"
                                 } else {
-                                    "Nada medido: en esta sesión no se ha enviado ningún turno al runtime, así que no hay throughput, latencia ni consumo de RAM que mostrar."
+                                    "sin medir (un 0 no prueba que no se haya enviado ningún turno)"
                                 }
+                                stressTestResult = "Vuelco de telemetría medida:\n" +
+                                        " • Throughput del último turno: $throughput\n" +
+                                        " • Latencia del turno: sin medir (HardwareTelemetry no guarda latencia; sólo la consola del cliente Ollama la imprime)\n" +
+                                        " • RAM usada: ${if (ramTotal > 0f) "%.2f GB".format(ramUsed) else "sin medir"}\n" +
+                                        " • Acelerador: ${hardware.npuGpuAccelerator}\n" +
+                                        " • No se ha ejecutado ninguna prueba de estrés: no hay rango operativo que calificar."
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = WarningAmber),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
@@ -404,6 +415,7 @@ fun SystemPerformanceReportScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 100.dp, max = 220.dp)
+                            .verticalScroll(crashLogsScrollState)
                             .background(DarkBackground, RoundedCornerShape(8.dp))
                             .border(1.dp, DarkBorder, RoundedCornerShape(8.dp))
                             .padding(10.dp)

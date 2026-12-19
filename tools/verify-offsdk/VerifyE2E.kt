@@ -14,6 +14,7 @@ private fun check(name: String, condition: Boolean, detail: String) {
 
 private const val HOST = "http://127.0.0.1:11434"
 private const val WEBHOOK = "https://api.openclaw.io/v1/whatsapp/webhook"
+private const val FALLBACK_MARK = "[Runtime local sin respuesta]"
 
 private fun lastJarvis(engine: ClawEngine) =
     engine.chatMessages.value.lastOrNull { it.sender == "JARVIS" }?.text.orEmpty()
@@ -21,18 +22,38 @@ private fun lastJarvis(engine: ClawEngine) =
 private fun logsContaining(engine: ClawEngine, needle: String) =
     engine.consoleLogs.value.filter { it.message.contains(needle) }
 
+private fun respuestaInferenciaReal(reply: String, generados: Int): Boolean =
+    generados == 1 && reply.isNotBlank() && !reply.contains(FALLBACK_MARK)
+
 private fun send(engine: ClawEngine, text: String) =
     kotlinx.coroutines.runBlocking { engine.sendChatMessage(text, null, null, MobileActionEngine(Context())) }
 
 fun main() {
+    println("=== E2E-0: una respuesta estática nunca cuenta como inferencia real ===")
+    check("acepta exactamente una generación real sin reserva",
+        respuestaInferenciaReal("MAR", 1), "generados=1 reserva=false")
+    check("rechaza la reserva estática aunque exista un log de generación",
+        !respuestaInferenciaReal("respuesta $FALLBACK_MARK", 1), "generados=1 reserva=true")
+    check("rechaza una respuesta sin log de generación",
+        !respuestaInferenciaReal("MAR", 0), "generados=0 reserva=false")
+    check("rechaza más de una generación para el mismo turno",
+        !respuestaInferenciaReal("MAR", 2), "generados=2 reserva=false")
+    check("rechaza una respuesta vacía aunque exista un log de generación",
+        !respuestaInferenciaReal("", 1), "generados=1 texto_vacío=true")
+    check("rechaza una respuesta compuesta sólo por espacios",
+        !respuestaInferenciaReal("   ", 1), "generados=1 texto_sólo_espacios=true")
+
+    val liveModel = runBlocking { primerModeloLocal() }
     println("=== E2E-1: auto-resolución cuando el modelo configurado NO existe ===")
-    runBlocking {
+    if (liveModel == null) {
+        omitirLive("E2E-1", "sin Ollama real en $HOST")
+    } else runBlocking {
         val engine = ClawEngine()
         check("modelo por defecto de la app no existe en el servidor",
             engine.ollamaConfig.value.modelName == "qwen3.5:custom-claw",
             engine.ollamaConfig.value.modelName)
-        // El hostUrl por defecto de la app es 10.0.2.2 (alias del emulador Android),
-        // inalcanzable desde una JVM de escritorio: se apunta al mismo servidor en localhost.
+        // El hostUrl por defecto de la app es 127.0.0.1 (el runtime en el propio dispositivo,
+        // vía adb reverse en un teléfono real). Aquí se apunta al mismo servidor en localhost.
         engine.updateOllamaConfig(HOST, "qwen3.5:custom-claw", WEBHOOK, false)
 
         val tpsBefore = engine.hardwareTelemetry.value.tokensPerSecond
@@ -64,13 +85,15 @@ fun main() {
     }
 
     println()
-    println("=== E2E-1b: host de fábrica (10.0.2.2) inalcanzable -> descubrimiento del runtime local ===")
-    runBlocking {
-        // Configuración tal y como viene la app: host del emulador + modelo inexistente.
+    println("=== E2E-1b: config de fábrica -> el host local responde y el modelo se auto-resuelve ===")
+    if (liveModel == null) {
+        omitirLive("E2E-1b", "sin Ollama real en $HOST")
+    } else runBlocking {
+        // Configuración tal y como viene la app: host de fábrica + modelo inexistente.
         val store = com.example.clawcode.core.storage.InMemoryOllamaConfigStore()
         val engine = ClawEngine(configStore = store)
         check("config de fábrica intacta antes de enviar",
-            engine.ollamaConfig.value.hostUrl == "http://10.0.2.2:11434" &&
+            engine.ollamaConfig.value.hostUrl == "http://127.0.0.1:11434" &&
                     engine.ollamaConfig.value.modelName == "qwen3.5:custom-claw",
             "${engine.ollamaConfig.value.hostUrl} | ${engine.ollamaConfig.value.modelName}")
 
@@ -79,27 +102,53 @@ fun main() {
         println("    ---- RESPUESTA SIN CONFIGURAR NADA ----")
         println("    $reply")
 
-        check("descubrimiento de host activado",
-            logsContaining(engine, "[HOST_AUTORESOLVED]").isNotEmpty(),
+        check("no hace falta descubrir host: el de fábrica ya es el del propio teléfono",
+            logsContaining(engine, "[HOST_AUTORESOLVED]").isEmpty(),
             logsContaining(engine, "[HOST_AUTORESOLVED]").firstOrNull()?.message?.take(180) ?: "ninguno")
+        check("auto-resolución de modelo activada (el modelo de fábrica no existe)",
+            logsContaining(engine, "[MODEL_AUTORESOLVED]").isNotEmpty(),
+            logsContaining(engine, "[MODEL_AUTORESOLVED]").firstOrNull()?.message?.take(180) ?: "ninguno")
         check("el chat responde con inferencia REAL usando la config de fábrica",
             reply.isNotBlank() && !reply.contains("Comprendido. He procesado tu solicitud"), "len=${reply.length}")
         check("inferencia REAL registrada",
             logsContaining(engine, "Inferencia REAL vía Ollama").isNotEmpty(),
             logsContaining(engine, "Inferencia REAL vía Ollama").firstOrNull()?.message?.take(190) ?: "ninguno")
-        check("host descubierto adoptado en la config",
+        check("el host de fábrica se conserva",
             engine.ollamaConfig.value.hostUrl == "http://127.0.0.1:11434",
             engine.ollamaConfig.value.hostUrl)
         check("modelo real adoptado en la config",
-            engine.ollamaConfig.value.modelName == "qwen2.5:0.5b",
+            engine.ollamaConfig.value.modelName == liveModel,
             engine.ollamaConfig.value.modelName)
-        check("descubrimiento persistido (no se repite en cada mensaje)",
-            store.load()?.hostUrl == "http://127.0.0.1:11434", "${store.load()?.hostUrl}")
+        check("config resuelta persistida (no se repite en cada mensaje)",
+            store.load()?.hostUrl == "http://127.0.0.1:11434" &&
+                    store.load()?.modelName == liveModel,
+            "${store.load()?.hostUrl} | ${store.load()?.modelName}")
 
         send(engine, "Di la palabra SEGUNDA y nada mas.")
-        check("el segundo mensaje ya no vuelve a descubrir",
-            logsContaining(engine, "[HOST_AUTORESOLVED]").size == 1,
-            "veces=${logsContaining(engine, "[HOST_AUTORESOLVED]").size}")
+        check("el segundo mensaje ya no vuelve a auto-resolver",
+            logsContaining(engine, "[MODEL_AUTORESOLVED]").size == 1,
+            "veces=${logsContaining(engine, "[MODEL_AUTORESOLVED]").size}")
+    }
+
+    println()
+    println("=== E2E-1b2: host que NO es el de fábrica -> no se reescribe, se avisa ===")
+    runBlocking {
+        // El alias del emulador ya no es el host de fábrica: si el usuario (o una configuración
+        // vieja) lo deja puesto, el motor NO lo cambia por su cuenta y explica por qué no responde.
+        val store = com.example.clawcode.core.storage.InMemoryOllamaConfigStore()
+        val engine = ClawEngine(configStore = store)
+        engine.updateOllamaConfig("http://10.0.2.2:11434", "qwen2.5:0.5b", WEBHOOK, false)
+
+        send(engine, "Di la palabra EMULADOR y nada mas.")
+        val reply = lastJarvis(engine)
+        check("el host que no es el de fábrica no se toca",
+            engine.ollamaConfig.value.hostUrl == "http://10.0.2.2:11434",
+            engine.ollamaConfig.value.hostUrl)
+        check("no se anuncia ningún descubrimiento de host",
+            logsContaining(engine, "[HOST_AUTORESOLVED]").isEmpty(), "ninguno")
+        check("el chat explica que ese host sólo existe en el emulador",
+            reply.contains("emulador") && reply.contains("127.0.0.1:11434"),
+            reply.lineSequence().lastOrNull { it.contains("emulador") }?.take(150).orEmpty())
     }
 
     println()
@@ -121,15 +170,19 @@ fun main() {
 
     println()
     println("=== E2E-2: sendChatMessage() con modelo local explícito ===")
-    runBlocking {
+    if (liveModel == null) {
+        omitirLive("E2E-2", "sin Ollama real en $HOST")
+    } else runBlocking {
         val engine = ClawEngine()
-        engine.updateOllamaConfig(HOST, "qwen2.5:0.5b", WEBHOOK, false)
+        engine.updateOllamaConfig(HOST, liveModel, WEBHOOK, false)
 
         send(engine, "Di la palabra MARMOTA y nada mas.")
         val reply = lastJarvis(engine)
         println("    ---- RESPUESTA DEL CHAT ----")
         println("    $reply")
-        check("respuesta real del modelo", reply.isNotBlank(), "len=${reply.length}")
+        val generated = logsContaining(engine, "[MODEL_RESPONSE_GENERATED]")
+        check("respuesta real del modelo", respuestaInferenciaReal(reply, generated.size),
+            "generados=${generated.size} reserva_estatica=${reply.contains(FALLBACK_MARK)} len=${reply.length}")
         check("sin plantilla simulada", !reply.contains("Comprendido. He procesado tu solicitud"), "limpio")
         check("sin auto-resolución (modelo válido)", logsContaining(engine, "[MODEL_AUTORESOLVED]").isEmpty(), "ninguno")
 
@@ -139,9 +192,11 @@ fun main() {
 
     println()
     println("=== E2E-3: el historial multi-turno llega al runtime real ===")
-    runBlocking {
+    if (liveModel == null) {
+        omitirLive("E2E-3", "sin Ollama real en $HOST")
+    } else runBlocking {
         val engine = ClawEngine()
-        engine.updateOllamaConfig(HOST, "qwen2.5:0.5b", WEBHOOK, false)
+        engine.updateOllamaConfig(HOST, liveModel, WEBHOOK, false)
 
         send(engine, "Memoriza este codigo: KIWI-7788. Confirma en una palabra.")
         send(engine, "Cual era el codigo que te dije? Responde solo con el codigo.")
@@ -205,10 +260,27 @@ fun main() {
         send(engine, "Configura la herramienta Google_AI_Edge_Gallery_Bridge para que use el modelo DeepSeek-R1-Distill-Qwen-1.5B")
         check("baseModel reconfigurado", engine.jarvisModfile.value.baseModel == "DeepSeek-R1-Distill-Qwen-1.5B",
             engine.jarvisModfile.value.baseModel)
-        check("no se llamó al modelo en la ruta de acción",
-            logsContaining(engine, "Inferencia REAL vía Ollama").isEmpty(), "sin inferencia")
+        val bubble = engine.chatMessages.value.last { it.sender == "JARVIS" }.text
+        check("la respuesta publicada empieza por el hecho medido de la acción",
+            bubble.trimStart().startsWith("Ajuste del modfile aplicado"), bubble.take(140))
+        check("el resultado medido de la acción viaja al modelo, no una afirmación suya",
+            bubble.contains("DeepSeek-R1-Distill-Qwen-1.5B"), bubble.take(200))
         check("mensajes añadidos", engine.chatMessages.value.size == before + 2,
             "delta=${engine.chatMessages.value.size - before}")
+
+        // La acción no depende del modelo: con el runtime caído se aplica igual y la respuesta
+        // sigue siendo el hecho medido, no una narración inventada.
+        val sinRuntime = ClawEngine()
+        sinRuntime.updateOllamaConfig("http://127.0.0.1:11499", "qwen2.5:0.5b", WEBHOOK, false)
+        send(sinRuntime, "Configura la herramienta Google_AI_Edge_Gallery_Bridge para que use el modelo DeepSeek-R1-Distill-Qwen-1.5B")
+        check("la acción se aplica aunque el runtime esté caído",
+            sinRuntime.jarvisModfile.value.baseModel == "DeepSeek-R1-Distill-Qwen-1.5B",
+            sinRuntime.jarvisModfile.value.baseModel)
+        val bubbleSinRuntime = sinRuntime.chatMessages.value.last { it.sender == "JARVIS" }.text
+        check("sin runtime, la respuesta es el hecho medido y el aviso de fallo real",
+            bubbleSinRuntime.contains("Ajuste del modfile aplicado") &&
+                    bubbleSinRuntime.contains("[Runtime local sin respuesta]"),
+            bubbleSinRuntime.take(200))
     }
 
     println()

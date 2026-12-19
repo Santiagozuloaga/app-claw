@@ -25,6 +25,11 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -255,7 +260,12 @@ fun ClawLiveScreen(
             ) {
                 Icon(
                     imageVector = if (isMicMuted) Icons.Default.MicOff else Icons.Default.GraphicEq,
-                    contentDescription = "Voice Indicator",
+                    // "Voice Indicator" no decía nada: el orbe es el único aviso visual del estado
+                    // del micro, así que el estado tiene que estar en la etiqueta.
+                    contentDescription = if (isMicMuted)
+                        "Micrófono silenciado"
+                    else
+                        "Micrófono activo: listo para una frase",
                     tint = if (isMicMuted) RedError else palette.primary,
                     modifier = Modifier.size(42.dp)
                 )
@@ -372,20 +382,19 @@ fun ClawLiveScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf("Estado Sistema", "Reporte RAM", "Tomar Foto", "Escanear OCR").forEach { prompt ->
+                listOf("Estado Sistema", "Reporte RAM", "Tomar Foto", "OCR (sin motor)").forEach { prompt ->
                     Surface(
                         color = palette.surface,
                         shape = RoundedCornerShape(10.dp),
                         border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
                         onClick = {
+                            // El motor ya detecta y ejecuta la acción a partir de la frase: llamarla
+                            // también aquí abría la cámara dos veces y repetía el aviso de OCR.
                             when (prompt) {
                                 "Tomar Foto" -> {
-                                    val (lanzada, detalle) = viewModel.mobileActionEngine.executeActionIntent("take_photo_camera", emptyMap())
-                                    resultadoCapturaCamara = if (lanzada) detalle else "Nada lanzado: $detalle"
                                     handleUserVoicePrompt("Toma una foto con la cámara")
                                 }
-                                "Escanear OCR" -> {
-                                    viewModel.mobileActionEngine.executeActionIntent("scan_image_ocr", emptyMap())
+                                "OCR (sin motor)" -> {
                                     handleUserVoicePrompt("Extrae texto con OCR")
                                 }
                                 "Estado Sistema" -> {
@@ -420,7 +429,11 @@ fun ClawLiveScreen(
                     value = customVoiceInput,
                     onValueChange = { customVoiceInput = it },
                     placeholder = { Text("Escribe o habla a JARVIS...", fontSize = 11.sp, color = TextMuted) },
-                    modifier = Modifier.weight(1f),
+                    // Sin label visible -> sin esto el volcado lo saca como "edit text, unnamed".
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("input_live_voz")
+                        .semantics { contentDescription = "Campo de texto o voz para JARVIS" },
                     shape = RoundedCornerShape(16.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = palette.primary,
@@ -446,10 +459,20 @@ fun ClawLiveScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .background(palette.primary, CircleShape)
+                        // La misma tecla hace dos cosas distintas según haya texto o no; "Action"
+                        // no permitía ni hablar de ella ni pulsarla desde un volcado.
+                        .testTag("btn_enviar_o_dictar")
+                        .semantics {
+                            contentDescription = if (customVoiceInput.isNotBlank())
+                                "Enviar el texto escrito a JARVIS"
+                            else
+                                "Dictar una frase por micrófono"
+                            role = Role.Button
+                        }
                 ) {
                     Icon(
                         imageVector = if (customVoiceInput.isNotBlank()) Icons.Default.Send else Icons.Default.Mic,
-                        contentDescription = "Action",
+                        contentDescription = null,
                         tint = DarkBackground
                     )
                 }
@@ -484,10 +507,18 @@ fun ClawLiveScreen(
                             if (isMicMuted) RedError.copy(alpha = 0.2f) else palette.primary.copy(alpha = 0.2f),
                             CircleShape
                         )
+                        // Es un conmutador: el color era el único que comunicaba el estado, y eso
+                        // no llega ni a TalkBack ni a un volcado de accesibilidad.
+                        .testTag("btn_conmutar_microfono")
+                        .semantics {
+                            contentDescription = "Silenciar o reactivar el micrófono"
+                            role = Role.Switch
+                            stateDescription = if (isMicMuted) "silenciado" else "activo"
+                        }
                 ) {
                     Icon(
                         imageVector = if (isMicMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                        contentDescription = "Mic",
+                        contentDescription = null,
                         tint = if (isMicMuted) RedError else palette.primary
                     )
                 }

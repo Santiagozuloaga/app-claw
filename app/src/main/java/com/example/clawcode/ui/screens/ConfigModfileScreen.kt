@@ -12,7 +12,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -224,15 +223,7 @@ fun ConfigModfileScreen(viewModel: ClawViewModel) {
                     selectedTabIndex = selectedCategoryIndex,
                     containerColor = DarkSurface,
                     contentColor = NeonEmerald,
-                    edgePadding = 12.dp,
-                    indicator = { tabPositions ->
-                        if (selectedCategoryIndex < tabPositions.size) {
-                            TabRowDefaults.Indicator(
-                                Modifier.tabIndicatorOffset(tabPositions[selectedCategoryIndex]),
-                                color = NeonEmerald
-                            )
-                        }
-                    }
+                    edgePadding = 12.dp
                 ) {
                     categories.forEachIndexed { index, title ->
                         Tab(
@@ -327,14 +318,17 @@ fun AgentPersonalitySettings(viewModel: ClawViewModel) {
     ) {
         ConfigSection("AJUSTES DE MODELO") {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                // Las tres llamadas pasan los once argumentos explicitamente. Con siete bastaba
+                // para compilar, pero los tres que faltaban (voiceStyle, pitch, rate) tienen valor
+                // por defecto: tocar una etiqueta de perfil reseteaba en silencio la voz elegida.
                 ModelOption("Lite", selectedModel == "Lite") { 
-                    viewModel.updateJarvisModfile(jarvisModfile.agentName, "CLAW Lite (etiqueta del modfile)", jarvisModfile.systemPrompt, jarvisModfile.temperature, jarvisModfile.topP, jarvisModfile.wakeWord, jarvisModfile.enableVoiceTTS)
+                    viewModel.updateJarvisModfile(jarvisModfile.agentName, "CLAW Lite (etiqueta del modfile)", jarvisModfile.systemPrompt, jarvisModfile.temperature, jarvisModfile.topP, jarvisModfile.wakeWord, jarvisModfile.enableVoiceTTS, jarvisModfile.voiceStyle, jarvisModfile.pitchMultiplier, jarvisModfile.speechRateMultiplier)
                 }
                 ModelOption("Standard", selectedModel == "Standard") { 
-                    viewModel.updateJarvisModfile(jarvisModfile.agentName, "CLAW Standard (etiqueta del modfile)", jarvisModfile.systemPrompt, jarvisModfile.temperature, jarvisModfile.topP, jarvisModfile.wakeWord, jarvisModfile.enableVoiceTTS)
+                    viewModel.updateJarvisModfile(jarvisModfile.agentName, "CLAW Standard (etiqueta del modfile)", jarvisModfile.systemPrompt, jarvisModfile.temperature, jarvisModfile.topP, jarvisModfile.wakeWord, jarvisModfile.enableVoiceTTS, jarvisModfile.voiceStyle, jarvisModfile.pitchMultiplier, jarvisModfile.speechRateMultiplier)
                 }
                 ModelOption("Pro", selectedModel == "Pro") { 
-                    viewModel.updateJarvisModfile(jarvisModfile.agentName, "CLAW Pro (etiqueta del modfile)", jarvisModfile.systemPrompt, jarvisModfile.temperature, jarvisModfile.topP, jarvisModfile.wakeWord, jarvisModfile.enableVoiceTTS)
+                    viewModel.updateJarvisModfile(jarvisModfile.agentName, "CLAW Pro (etiqueta del modfile)", jarvisModfile.systemPrompt, jarvisModfile.temperature, jarvisModfile.topP, jarvisModfile.wakeWord, jarvisModfile.enableVoiceTTS, jarvisModfile.voiceStyle, jarvisModfile.pitchMultiplier, jarvisModfile.speechRateMultiplier)
                 }
             }
             // Estos tres botones sólo rotulan el modfile; el modelo que contesta es el del runtime configurado.
@@ -540,7 +534,7 @@ fun DynamicThemeConfigSection(viewModel: ClawViewModel) {
         if (jarvisModfile.useAutoDynamicTheme) {
             // "según las tareas, personalidad y procesador" no era verificable: ningún acelerador se
             // consulta, y con el modo automático getDynamicThemePalette fija los colores de identidad.
-            Text("Modo Automático: la paleta de identidad es fija; sólo la temperatura de batería medida altera los colores. Personalidad y Tarea se guardan en el modfile (JarvisModfile.personality / currentTaskMode) y se muestran como etiqueta.", color = TextSecondary, fontSize = 11.sp, lineHeight = 15.sp)
+            Text("Modo Automático: la paleta de identidad es fija; sólo la temperatura de batería medida altera los colores. Personalidad y Tarea se guardan sólo en memoria del proceso (JarvisModfile.personality / currentTaskMode), se muestran como etiqueta y se pierden al reiniciar la app.", color = TextSecondary, fontSize = 11.sp, lineHeight = 15.sp)
             Spacer(modifier = Modifier.height(8.dp))
             
             Text("1. Personalidad", color = palette.primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)

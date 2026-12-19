@@ -1,5 +1,6 @@
 package com.example.clawcode.ui.screens
 
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -53,7 +54,7 @@ fun ModelManagerScreen(viewModel: ClawViewModel) {
     val downloadProgresses by modelRepo.downloadManager.downloadProgresses.collectAsState()
 
     var activeTab by remember { mutableStateOf(0) } // 0 = Catálogo Hugging Face, 1 = Configuración, 2 = Prueba de Puente Qwen
-    var testPromptInput by remember { mutableStateOf("Hola JARVIS, ¿cuál es tu estado en mi Vivo V25?") }
+    var testPromptInput by remember { mutableStateOf("Hola JARVIS, ¿cuál es tu estado?") }
 
     Column(
         modifier = Modifier
@@ -82,29 +83,9 @@ fun ModelManagerScreen(viewModel: ClawViewModel) {
                 )
             }
 
-            Surface(
-                color = NeonEmerald.copy(alpha = 0.15f),
-                shape = RoundedCornerShape(20.dp),
-                border = androidx.compose.foundation.BorderStroke(1.dp, NeonEmerald)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .background(NeonEmerald, CircleShape)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "AUTÓNOMO",
-                        color = NeonEmerald,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
+            // Quitada la pastilla verde "AUTÓNOMO" con su punto encendido: era un literal sin
+            // estado detras, y contradecía la frase que acaba de decir esta misma cabecera ("esta
+            // build no los ejecuta en el dispositivo"). Ninguna medicion produce autonomia.
         }
 
         Spacer(modifier = Modifier.height(14.dp))
@@ -168,9 +149,9 @@ fun ModelManagerScreen(viewModel: ClawViewModel) {
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("MODELO ACTIVO ACTUALMENTE", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text("PREFERENCIA GGUF GUARDADA", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             Text(runtimeConfig.activeModelName, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            Text("Contexto: ${runtimeConfig.contextLength} tokens | Temp: ${runtimeConfig.temperature}", color = TextSecondary, fontSize = 11.sp)
+                            Text("Contexto y temperatura guardados localmente: ${runtimeConfig.contextLength} tokens · Temp ${runtimeConfig.temperature}. Ningún runtime GGUF embebido los aplica.", color = TextSecondary, fontSize = 11.sp)
                         }
                     }
                 }
@@ -210,7 +191,13 @@ fun ModelManagerScreen(viewModel: ClawViewModel) {
                                     wakeWord = "Jarvis",
                                     enableVoiceTTS = true
                                 )
-                                Toast.makeText(context, "Modelo ${model.name} activado como motor local", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(
+                                    context,
+                                    "Preferencia GGUF guardada en esta app. Quien responde sigue siendo " +
+                                            "${viewModel.engine.nombreProveedorActivo()} con el modelo '${ollamaConfig.modelName}' " +
+                                            "en ${ollamaConfig.hostUrl}, y no se ejecuta en el teléfono.",
+                                    Toast.LENGTH_LONG
+                                ).show()
                             },
                             onDelete = {
                                 modelRepo.deleteModel(model.id)
@@ -233,19 +220,21 @@ fun ModelManagerScreen(viewModel: ClawViewModel) {
                             contextLength = newCtx,
                             powerSavingMode = powerSave
                         )
-                        Toast.makeText(context, "Ajustes de inferencia GGUF guardados", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Preferencias GGUF guardadas en la app; no viajan al runtime configurado", Toast.LENGTH_LONG).show()
                     }
                 )
             }
             2 -> {
                 // Qwen Bridge Tester Tab
                 QwenBridgeTestingContent(
+                    context = context,
                     qwenBridge = qwenBridge,
                     bridgeState = bridgeState,
                     lastTestResult = lastTestResult,
                     testPromptInput = testPromptInput,
                     onPromptChange = { testPromptInput = it },
-                    scope = scope
+                    scope = scope,
+                    nombreConfigurado = ollamaConfig.modelName
                 )
             }
         }
@@ -288,7 +277,7 @@ fun ModelCardItem(
                         if (isActive) {
                             Spacer(modifier = Modifier.width(6.dp))
                             Surface(color = NeonEmerald, shape = RoundedCornerShape(4.dp)) {
-                                Text("EN USO", color = DarkBackground, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+                                Text("PREFERENCIA", color = DarkBackground, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
                             }
                         }
                     }
@@ -327,7 +316,15 @@ fun ModelCardItem(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = if (status == DownloadStatus.VERIFYING) "Verificando Hash SHA256..." else "Descargando por partes (${"%.1f".format(pct)}%)",
+                            text = if (status == DownloadStatus.VERIFYING) {
+                                if (model.sha256.isBlank()) {
+                                    "Verificando sólo la talla (contenido no verificado)..."
+                                } else {
+                                    "Verificando SHA-256..."
+                                }
+                            } else {
+                                "Descargando por partes (${"%.1f".format(pct)}%)"
+                            },
                             color = NeonEmerald,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -338,10 +335,36 @@ fun ModelCardItem(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     LinearProgressIndicator(
-                        progress = pct / 100f,
+                        progress = { pct / 100f },
                         modifier = Modifier.fillMaxWidth().height(6.dp),
                         color = NeonEmerald,
                         trackColor = DarkSurfaceVariant
+                    )
+                }
+            }
+
+            val avisoIntegridad = progress?.errorMessage?.takeIf { it.isNotBlank() }
+                ?: if (model.sha256.isBlank()) {
+                    "Sólo se verifica la talla; contenido no verificado (sin SHA-256 en el manifiesto)."
+                } else {
+                    null
+                }
+            if (avisoIntegridad != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    color = if (status == DownloadStatus.ERROR) RedError.copy(alpha = 0.12f) else NeonAmber.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        if (status == DownloadStatus.ERROR) RedError.copy(alpha = 0.5f) else NeonAmber.copy(alpha = 0.5f)
+                    )
+                ) {
+                    Text(
+                        avisoIntegridad,
+                        color = if (status == DownloadStatus.ERROR) RedError else NeonAmber,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                     )
                 }
             }
@@ -392,6 +415,23 @@ fun ModelCardItem(
                         }
                     }
 
+                    DownloadStatus.ERROR -> {
+                        Button(
+                            onClick = onDownload,
+                            colors = ButtonDefaults.buttonColors(containerColor = NeonAmber),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, tint = DarkBackground, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Reintentar", color = DarkBackground, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Default.Delete, contentDescription = "Eliminar", tint = RedError)
+                        }
+                    }
+
                     DownloadStatus.INSTALLED, DownloadStatus.ACTIVE -> {
                         if (!isActive) {
                             Button(
@@ -401,7 +441,7 @@ fun ModelCardItem(
                             ) {
                                 Icon(Icons.Default.Check, contentDescription = null, tint = DarkBackground, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Activar Modelo", color = DarkBackground, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text("Guardar Preferencia", color = DarkBackground, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                         }
@@ -502,8 +542,11 @@ fun InferenceSettingsContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("Modo Ahorro de Batería (NPU Dynamic Throttle)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                Text("Reduce el consumo térmico en sesiones de inferencia largas", color = TextMuted, fontSize = 11.sp)
+                Text("Modo Ahorro de Batería", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                // No hay acelerador que regular: `npuGpuAccelerator` vale "Ninguno" y ningun
+                // consumidor lee el flag, asi que el interruptor se guarda pero no cambia la
+                // ejecucion. Decirlo es mejor que prometer "consumo termico en sesiones largas".
+                Text("Sin efecto en esta build: no hay acelerador que limitar y nadie lee el valor", color = TextMuted, fontSize = 11.sp)
             }
             Switch(
                 checked = powerSave,
@@ -522,19 +565,21 @@ fun InferenceSettingsContent(
         ) {
             Icon(Icons.Default.Save, contentDescription = null, tint = DarkBackground)
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Guardar Parámetros GGUF", color = DarkBackground, fontWeight = FontWeight.Bold)
+            Text("Guardar Preferencias GGUF", color = DarkBackground, fontWeight = FontWeight.Bold)
         }
     }
 }
 
 @Composable
 fun QwenBridgeTestingContent(
+    context: Context,
     qwenBridge: com.example.clawcode.core.model.QwenModelBridgeService,
     bridgeState: com.example.clawcode.core.model.QwenModelBridgeState,
     lastTestResult: com.example.clawcode.core.model.QwenTestInferenceResult?,
     testPromptInput: String,
     onPromptChange: (String) -> Unit,
-    scope: kotlinx.coroutines.CoroutineScope
+    scope: kotlinx.coroutines.CoroutineScope,
+    nombreConfigurado: String
 ) {
     Column(
         modifier = Modifier
@@ -550,14 +595,22 @@ fun QwenBridgeTestingContent(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text("Puente de Carga Asíncrona Qwen 3.5/3.6 GGUF", color = NeonPurple, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text("Puente de verificación e inferencia HTTP", color = NeonPurple, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(6.dp))
                 
                 val statusText = when (bridgeState) {
-                    is com.example.clawcode.core.model.QwenModelBridgeState.Unloaded -> "Estado: Modelo No Cargado en Memoria"
-                    is com.example.clawcode.core.model.QwenModelBridgeState.Loading -> "Cargando Tensores: ${(bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Loading).stepMessage}"
-                    is com.example.clawcode.core.model.QwenModelBridgeState.Ready -> "Modelo Listo: ${(bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Ready).modelName} (${(bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Ready).loadedSizeMb} MB)"
-                    is com.example.clawcode.core.model.QwenModelBridgeState.Inferring -> "Generando Tokens: ${(bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Inferring).currentTokens} tokens (${String.format("%.1f", (bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Inferring).tokensPerSecond)} t/s)"
+                    is com.example.clawcode.core.model.QwenModelBridgeState.Unloaded -> "Estado: sin verificar en el runtime"
+                    is com.example.clawcode.core.model.QwenModelBridgeState.Loading -> "Verificando runtime: ${(bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Loading).stepMessage}"
+                    is com.example.clawcode.core.model.QwenModelBridgeState.Ready -> {
+                        val verificado = bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Ready
+                        "Verificado: ${verificado.modelName} · ${"%.1f".format(verificado.sizeMb)} MB (${verificado.sizeOrigin}) · " +
+                                "contexto ${verificado.contextLength} · ${verificado.quantType}"
+                    }
+                    is com.example.clawcode.core.model.QwenModelBridgeState.Inferring -> {
+                        val inferencia = bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Inferring
+                        if (inferencia.currentTokens == 0) "Inferencia HTTP en curso: esperando el primer delta"
+                        else "Inferencia HTTP: ${inferencia.currentTokens} deltas (${String.format("%.1f", inferencia.tokensPerSecond)} deltas/s)"
+                    }
                     is com.example.clawcode.core.model.QwenModelBridgeState.Error -> "Error: ${(bridgeState as com.example.clawcode.core.model.QwenModelBridgeState.Error).message}"
                 }
                 Text(statusText, color = TextPrimary, fontSize = 12.sp)
@@ -568,14 +621,18 @@ fun QwenBridgeTestingContent(
                     Button(
                         onClick = {
                             scope.launch {
+                                // El puente resuelve contra el catalogo real del runtime; aqui solo
+                                // hace falta el nombre preferido. Sin tamano, hash ni URL escritos a
+                                // mano: viajaba un sha256 "f3a2b..." y 1,94 GB que no correspondian
+                                // a nada descargado ni medido.
                                 val descriptor = ModelDescriptor(
-                                    id = "qwen-3.5-3b-gguf",
-                                    name = "Qwen 3.5 3B GGUF",
-                                    version = "3.5",
-                                    type = "gguf",
-                                    sizeBytes = 1940000000L,
-                                    sha256 = "f3a2b...",
-                                    downloadUrl = "https://huggingface.co/Qwen/Qwen3.5-3B-GGUF"
+                                    id = nombreConfigurado,
+                                    name = nombreConfigurado,
+                                    version = "",
+                                    type = "ollama",
+                                    sizeBytes = 0L,
+                                    sha256 = "",
+                                    downloadUrl = ""
                                 )
                                 qwenBridge.loadQwenModelAsync(descriptor)
                             }
@@ -583,17 +640,27 @@ fun QwenBridgeTestingContent(
                         colors = ButtonDefaults.buttonColors(containerColor = NeonPurple),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text("Cargar Tensores Async", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("Verificar modelo en el runtime", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
 
                     OutlinedButton(
                         onClick = {
-                            scope.launch { qwenBridge.unloadModelAsync() }
+                            scope.launch {
+                                val descargado = qwenBridge.unloadModelAsync()
+                                val estado = qwenBridge.bridgeState.value
+                                val motivo = (estado as? com.example.clawcode.core.model.QwenModelBridgeState.Error)?.message
+                                Toast.makeText(
+                                    context,
+                                    if (descargado) "Modelo descargado del runtime por HTTP"
+                                    else "El runtime no descargó el modelo${motivo?.let { ": $it" } ?: ""}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         },
                         shape = RoundedCornerShape(8.dp),
                         border = androidx.compose.foundation.BorderStroke(1.dp, TextMuted)
                     ) {
-                        Text("Descargar Memoria", color = TextMuted, fontSize = 11.sp)
+                        Text("Descargar del runtime", color = TextMuted, fontSize = 11.sp)
                     }
                 }
             }

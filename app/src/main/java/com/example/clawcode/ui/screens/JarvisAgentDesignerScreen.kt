@@ -5,9 +5,9 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.sp
 import com.example.clawcode.data.model.FileAttachmentItem
 import com.example.clawcode.ui.theme.*
 import com.example.clawcode.viewmodel.ClawViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -37,20 +39,24 @@ fun JarvisAgentDesignerScreen(viewModel: ClawViewModel) {
     val hardware by viewModel.hardwareTelemetry.collectAsState()
 
     // Espacio libre: lectura real de StatFs sobre el directorio de archivos de la app (el mismo
-    // sondeo que hace DiskSpaceManager). Si la llamada falla, no se imprime ninguna cifra.
-    val freeStorageGb = remember(context) {
-        val dir = context.getExternalFilesDir(null) ?: context.filesDir
-        runCatching {
-            val stat = StatFs(dir.absolutePath)
-            (stat.availableBlocksLong * stat.blockSizeLong) / (1024f * 1024f * 1024f)
-        }.getOrNull()
+    // sondeo que hace DiskSpaceManager), fuera del hilo principal. Si falla, no hay cifra.
+    val freeStorageGb by produceState<Float?>(initialValue = null, context) {
+        value = withContext(Dispatchers.IO) {
+            val dir = context.getExternalFilesDir(null) ?: context.filesDir
+            runCatching {
+                val stat = StatFs(dir.absolutePath)
+                (stat.availableBlocksLong * stat.blockSizeLong) / (1024f * 1024f * 1024f)
+            }.getOrNull()
+        }
     }
 
     // Ruta de modelos que usa la app (ModelStorage/DiskSpaceManager). Se muestra sólo como ruta:
     // aquí no se ha escrito ningún peso, así que no se puede verificar integridad de nada.
-    val modelsDirPath = remember(context) {
-        val base = context.getExternalFilesDir(null) ?: context.filesDir
-        java.io.File(base, "models").absolutePath
+    val modelsDirPath by produceState(initialValue = "…", context) {
+        value = withContext(Dispatchers.IO) {
+            val base = context.getExternalFilesDir(null) ?: context.filesDir
+            java.io.File(base, "models").absolutePath
+        }
     }
 
     // Texto ya resuelto para no repetir la comprobación de nullabilidad en la composición.
@@ -101,6 +107,10 @@ fun JarvisAgentDesignerScreen(viewModel: ClawViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(DarkBackground)
+            // Mismo defecto que tuvo Puente Ollama y que solo se ve en pantalla: la columna raiz
+            // no era desplazable, las tarjetas de arriba se comían la altura y el boton "Adjuntar"
+            // con su lista quedaban fuera.
+            .verticalScroll(rememberScrollState())
             .padding(16.dp)
     ) {
         // Top Header
@@ -123,7 +133,7 @@ fun JarvisAgentDesignerScreen(viewModel: ClawViewModel) {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Crea tu Modfile para el runtime Ollama que configures, con voz, visión y archivos",
+                    text = "Crea tu Modfile para el runtime HTTP que configures. Voz por TTS del sistema y nombres de archivo: no hay visión ni lectura del contenido.",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
@@ -663,11 +673,12 @@ fun JarvisAgentDesignerScreen(viewModel: ClawViewModel) {
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        LazyColumn(
+        // No LazyColumn: dentro de un verticalScroll la altura es infinita y revienta al medir.
+        Column(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            items(fileAttachments) { file ->
+            fileAttachments.forEach { file ->
                 FileAttachmentCard(file)
             }
         }

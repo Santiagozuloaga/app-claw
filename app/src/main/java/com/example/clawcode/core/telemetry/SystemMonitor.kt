@@ -45,8 +45,7 @@ class SystemMonitor(
         val availRamGb = memoryInfo.availMem / (1024f * 1024f * 1024f)
         val usedRamGb = if (memoryInfo.totalMem > 0L) totalRamGb - availRamGb else previous.ramUsedGb
 
-        // CPU: delta real de /proc/stat. Sin lectura previa no hay delta, y se conserva el valor
-        // anterior (0 = "sin medir") en lugar de inventar uno.
+        // CPU: delta real de /proc/stat. cpuUsageMeasured sólo pasa a true tras un delta válido.
         val cpuCores = Runtime.getRuntime().availableProcessors()
         val sample = readCpuSample()
         val cpuLoad = if (sample == null || previous.cpuTotalJiffies <= 0L) {
@@ -60,6 +59,8 @@ class SystemMonitor(
                 previous.cpuUsagePercent
             }
         }
+        val cpuUsageMeasured = previous.cpuUsageMeasured ||
+            (sample != null && previous.cpuTotalJiffies > 0L && sample.totalJiffies > previous.cpuTotalJiffies)
 
         return previous.copy(
             batteryLevelPercent = batteryPct,
@@ -68,6 +69,7 @@ class SystemMonitor(
             ramUsedGb = usedRamGb,
             cpuCores = cpuCores,
             cpuUsagePercent = cpuLoad,
+            cpuUsageMeasured = cpuUsageMeasured,
             cpuTotalJiffies = sample?.totalJiffies ?: previous.cpuTotalJiffies,
             cpuIdleJiffies = sample?.idleJiffies ?: previous.cpuIdleJiffies
         )

@@ -48,6 +48,24 @@ fun main() {
         sinNada["Google Workspace"].orEmpty())
 
     println()
+    println("=== CB-1b: un token no placeholder acredita presencia, no una conexión ===")
+    val mgrConTokens = AppConnectorManager(
+        Context(),
+        notionToken = "token_invalido_no_placeholder",
+        githubToken = "token_invalido_no_placeholder"
+    )
+    val conTokens = mgrConTokens.verificarEstadosApps()
+    check("Notion declara el token almacenado sin certificar el servicio",
+        conTokens["Notion"] == "Token almacenado (conexión no verificada)", conTokens["Notion"].orEmpty())
+    check("GitHub declara el token almacenado sin certificar el servicio",
+        conTokens["GitHub"] == "Token almacenado (conexión no verificada)", conTokens["GitHub"].orEmpty())
+    check("ningún estado convierte presencia del token en 'configurado'",
+        conTokens.values.none { it.contains("configur", ignoreCase = true) },
+        conTokens.filterValues { it.contains("configur", ignoreCase = true) }.keys.joinToString().ifEmpty { "cero afirmaciones de configuración" })
+    check("el arnés tampoco filtra el valor de los tokens",
+        conTokens.values.none { it.contains("token_invalido_no_placeholder") }, "sólo estados, nunca valores")
+
+    println()
     println("=== CB-2: con los paquetes presentes, la detección cambia pero no se inventa inferencia ===")
     FakePackages.manager.instalados += setOf("com.whatsapp", "com.google.android.gms", "com.google.android.aicore")
     val conTodo = mgr.verificarEstadosApps()

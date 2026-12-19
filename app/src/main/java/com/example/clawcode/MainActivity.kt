@@ -1,14 +1,18 @@
 package com.example.clawcode
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -44,9 +48,17 @@ enum class NavigationTab(val route: String, val title: String, val icon: ImageVe
 
 class MainActivity : ComponentActivity() {
     private val viewModel: ClawViewModel by viewModels()
+
+    // TakePicturePreview abre la cámara del sistema y devuelve una miniatura; no concede CAMERA ni la foto completa.
+    private val lanzadorCaptura =
+        registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+            viewModel.recibirCapturaDeCamara(bitmap)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        viewModel.mobileActionEngine.lanzadorCaptura = { lanzadorCaptura.launch(null) }
         setContent {
             val jarvisModfile by viewModel.jarvisModfile.collectAsStateWithLifecycle()
             val hardwareTelemetry by viewModel.hardwareTelemetry.collectAsStateWithLifecycle()
@@ -61,6 +73,13 @@ class MainActivity : ComponentActivity() {
                 MainAppScreen(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onDestroy() {
+        // El motor vive en el ViewModel y la pantalla no: si el lanzador se queda apuntando a esta
+        // Activity, filtrarla no la libera.
+        viewModel.mobileActionEngine.lanzadorCaptura = null
+        super.onDestroy()
     }
 }
 
@@ -98,14 +117,33 @@ fun MainAppScreen(viewModel: ClawViewModel) {
         }
     }
 
+    // Accesibilidad v1 (tarea #52): la última respuesta TERMINADA se anuncia por la propia ventana,
+    // con View.announceForAccessibility. Se decide aquí y no en el motor porque este effect es el que
+    // ve el estado de carga del turno: con el stream la burbuja existe desde el primer token y
+    // anunciarla la recitaría a medias. La regla vive en AnunciadorAccesibilidad, que sí se ejecuta
+    // en el arnés. Sin lector de pantalla activo esto no suena: nada de aquí afirma que se leyó.
+    val vistaAnclaje = androidx.compose.ui.platform.LocalView.current
+    val mensajesChat by viewModel.chatMessages.collectAsStateWithLifecycle()
+    val turnoEnCurso by viewModel.chatAwaitingRuntime.collectAsStateWithLifecycle()
+    var ultimoAnuncioId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(mensajesChat, turnoEnCurso) {
+        val anuncio = com.example.clawcode.service.AnunciadorAccesibilidad
+            .siguienteAnuncio(mensajesChat, turnoEnCurso, ultimoAnuncioId) ?: return@LaunchedEffect
+        // Se marca también el id aunque nadie escuche: si el usuario activa TalkBack más tarde, no
+        // debe recitar todas las respuestas anteriores de la sesión.
+        ultimoAnuncioId = anuncio.first
+        vistaAnclaje.announceForAccessibility(anuncio.second)
+    }
+
     var currentTab by remember { mutableStateOf(initialTab) }
     var tabStack by remember { mutableStateOf(listOf(initialTab)) }
 
     val jarvisModfile by viewModel.jarvisModfile.collectAsStateWithLifecycle()
-    // El rótulo del cajón y la lista de "recientes" salen ahora del estado real del motor:
-    // ollamaConfig.modelName (persistido por PrefsOllamaConfigStore) y chatMessages.
+    // El rótulo del cajón sale de ollamaConfig.modelName (persistido por PrefsOllamaConfigStore);
+    // la lista de conversaciones, de las sesiones reales del motor.
     val ollamaConfig by viewModel.ollamaConfig.collectAsStateWithLifecycle()
-    val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
+    val sesiones by viewModel.sesiones.collectAsStateWithLifecycle()
+    val sesionActiva by viewModel.sesionActiva.collectAsStateWithLifecycle()
     val consoleLogs by viewModel.consoleLogs.collectAsStateWithLifecycle()
     val drawerAvatarIcon = remember(jarvisModfile.selectedAvatarId) {
         when (jarvisModfile.selectedAvatarId) {
@@ -152,6 +190,7 @@ fun MainAppScreen(viewModel: ClawViewModel) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
                         .padding(16.dp)
                 ) {
                     // Drawer Header
@@ -197,6 +236,17 @@ fun MainAppScreen(viewModel: ClawViewModel) {
                     // "+ Nuevo Chat" Button (Gemini / Claude Style)
                     Button(
                         onClick = {
+                            // D9: ya no es sólo un navigateTo al hilo único. Crea una conversación
+                            // con su propio historial; con un turno en vuelo el motor la rechaza y
+                            // hay que decirlo, porque abrir el chat sin sesión nueva parece que sí fue.
+                            if (!viewModel.nuevaSesion()) {
+                                Toast.makeText(
+                                    context,
+                                    "No se creó la conversación: hay una inferencia en curso " +
+                                        "(se explica en la consola).",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                             navigateTo(NavigationTab.JARVIS_AGENT)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald),
@@ -204,6 +254,7 @@ fun MainAppScreen(viewModel: ClawViewModel) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 8.dp)
+                            .testTag("btn_nueva_sesion")
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(imageVector = Icons.Default.Add, contentDescription = "Nuevo Chat", tint = Color.Black)
@@ -214,11 +265,11 @@ fun MainAppScreen(viewModel: ClawViewModel) {
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Historial real del chat. Esta app tiene UN solo hilo (engine.chatMessages):
-                    // antes la lista traía 4 títulos inventados y pulsarlos no cargaba nada, así que
-                    // el rótulo deja de prometer "conversaciones" y los títulos salen de los mensajes.
+                    // Conversaciones reales del motor. Antes esta lista pintaba 4 títulos inventados
+                    // que no cargaban nada; ahora cada fila es una sesión con su propio hilo, y la
+                    // marca de modelo sólo aparece si un turno de verdad se sirvió con él.
                     Text(
-                        text = "💬 ÚLTIMOS MENSAJES ENVIADOS",
+                        text = "💬 CONVERSACIONES (${sesiones.size})",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextMuted,
@@ -226,41 +277,82 @@ fun MainAppScreen(viewModel: ClawViewModel) {
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
                     )
 
-                    val recentChats = chatMessages
-                        .filter { it.sender == "USER" }
-                        .takeLast(4)
-                        .reversed()
-                        .map { it.text.replace("\n", " ").take(46) }
-
-                    if (recentChats.isEmpty()) {
+                    if (sesiones.isEmpty()) {
                         Text(
-                            text = "Sin mensajes en el historial todavía.",
+                            text = "Sin conversaciones todavía.",
                             fontSize = 11.sp,
                             color = TextMuted,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
 
-                    recentChats.forEach { chatTitle ->
+                    sesiones.forEach { sesion ->
+                        val activa = sesion.id == sesionActiva
                         NavigationDrawerItem(
                             label = {
-                                Text(
-                                    text = chatTitle,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    color = TextSecondary
+                                Column {
+                                    Text(
+                                        text = sesion.titulo,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        color = if (activa) TextPrimary else TextSecondary
+                                    )
+                                    Text(
+                                        // El campo que se mira es el modelo de la sesion, no cuantos
+                                        // turnos tiene: una sesion migrada con 15 turnos decia "sin turnos".
+                                        text = if (sesion.modelo.isBlank()) "sin modelo" else "modelo: ${sesion.modelo}",
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        color = TextMuted
+                                    )
+                                }
+                            },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Default.ChatBubbleOutline,
+                                    contentDescription = null,
+                                    tint = if (activa) NeonEmerald else TextMuted,
+                                    modifier = Modifier.size(18.dp)
                                 )
                             },
-                            icon = { Icon(imageVector = Icons.Default.ChatBubbleOutline, contentDescription = null, tint = TextMuted, modifier = Modifier.size(18.dp)) },
-                            selected = false,
+                            selected = activa,
                             onClick = {
-                                // Abre el único chat que existe; no "carga una conversación" por título.
+                                if (!viewModel.abrirSesion(sesion.id)) {
+                                    Toast.makeText(
+                                        context,
+                                        "No se cambió de conversación: hay una inferencia en curso.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
                                 navigateTo(NavigationTab.JARVIS_AGENT)
+                            },
+                            badge = {
+                                IconButton(
+                                    onClick = {
+                                        if (!viewModel.borrarSesion(sesion.id)) {
+                                            Toast.makeText(
+                                                context,
+                                                "No se borró la conversación: hay una inferencia en curso o no está disponible.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .testTag("btn_borrar_sesion_${sesion.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Borrar ${sesion.titulo}",
+                                        tint = RedError,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             },
                             colors = NavigationDrawerItemDefaults.colors(
                                 unselectedContainerColor = Color.Transparent
                             ),
-                            modifier = Modifier.height(40.dp)
+                            modifier = Modifier.height(56.dp).testTag("sesion_${sesion.id}")
                         )
                     }
 

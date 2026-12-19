@@ -14,4 +14,14 @@ object BatteryManager {
 class StatFs(private val path: String) {
     val blockSizeLong: Long get() = 4096L
     val availableBlocksLong: Long get() = java.io.File(path).usableSpace / blockSizeLong
+    val blockCountLong: Long get() = java.io.File(path).totalSpace / blockSizeLong
+}
+
+/** android.os.Environment: sólo lo que usa DiskSpaceManager (la ruta del sondeo de StatFs). */
+object Environment {
+    fun getDataDirectory(): java.io.File = java.io.File(System.getProperty("user.dir"))
+
+    // Directorio de tipo que ClawViewModel pasa a getExternalFilesDir(); el arnés lo ignora y
+    // entrega siempre su carpeta temporal, pero la constante tiene que existir para que compile.
+    const val DIRECTORY_PICTURES = "Pictures"
 }

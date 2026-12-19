@@ -10,15 +10,15 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.URLEncoder
 
-class AppConnectorManager(private val context: Context) {
+class AppConnectorManager(
+    private val context: Context,
+    private val notionToken: String = "secret_tu_token_aqui",
+    private val notionDatabaseId: String = "tu_db_id_aqui",
+    private val githubToken: String = "ghp_tu_token_aqui",
+    private val aiEdgeKey: String = "TU_API_KEY_OPCIONAL"
+) {
 
     private val httpClient = OkHttpClient()
-
-    // Configuración de Tokens (Debes reemplazarlos por los tuyos)
-    private val NOTION_TOKEN = "secret_tu_token_aqui"
-    private val NOTION_DATABASE_ID = "tu_db_id_aqui"
-    private val GITHUB_TOKEN = "ghp_tu_token_aqui"
-    private val AI_EDGE_KEY = "TU_API_KEY_OPCIONAL"
 
     /**
      * PANEL DE VERIFICACIÓN "APP POR APP"
@@ -37,13 +37,18 @@ class AppConnectorManager(private val context: Context) {
         else
             "Sin Google Play Services en este dispositivo"
 
-        // 3. Notion. Antes: `startsWith("secret_")` -> "Configurada". Como el valor de fábrica ES
-        //    "secret_tu_token_aqui", el panel decía "Configurada" precisamente cuando no hay token.
-        //    Ningún valor se muestra: sólo si está reemplazado.
-        estados["Notion"] = if (esCredencialReal(NOTION_TOKEN, "secret_tu_token")) "Token propio configurado" else "Falta Token (hay un placeholder sin reemplazar)"
+        // 3. Notion. Un valor fuera del placeholder sólo prueba que hay un token almacenado; no prueba
+        //    que el servicio lo acepte. El panel no puede llamar a la red para certificarlo.
+        estados["Notion"] = if (esCredencialPresente(notionToken, "secret_tu_token"))
+            "Token almacenado (conexión no verificada)"
+        else
+            "Falta Token (hay un placeholder sin reemplazar)"
 
-        // 4. GitHub, con la misma corrección.
-        estados["GitHub"] = if (esCredencialReal(GITHUB_TOKEN, "ghp_tu_token")) "Token propio configurado" else "Falta Token (hay un placeholder sin reemplazar)"
+        // 4. GitHub, con la misma distinción entre presencia y validez.
+        estados["GitHub"] = if (esCredencialPresente(githubToken, "ghp_tu_token"))
+            "Token almacenado (conexión no verificada)"
+        else
+            "Falta Token (hay un placeholder sin reemplazar)"
 
         // 5. Google AI Edge. Se sondea el paquete de AICore en vez de afirmarlo: si está, sigue sin
         //    significar que esta build ejecute algo en él (ninguna ruta carga pesos en el proceso).
@@ -56,10 +61,10 @@ class AppConnectorManager(private val context: Context) {
     }
 
     /**
-     * Una credencial cuenta como configurada sólo si salió del placeholder. `prefijo` es el arranque
-     * del valor de fábrica; nunca se devuelve ni se registra el contenido del token.
+     * Una credencial está presente sólo si salió del placeholder. `prefijo` es el arranque del valor
+     * de fábrica; nunca se devuelve ni se registra el contenido del token. Presencia no equivale a validez.
      */
-    private fun esCredencialReal(valor: String, prefijoPlaceholder: String): Boolean =
+    private fun esCredencialPresente(valor: String, prefijoPlaceholder: String): Boolean =
         valor.isNotBlank() && !valor.startsWith(prefijoPlaceholder)
 
     private fun esAppInstalada(packageName: String): Boolean {
@@ -94,7 +99,7 @@ class AppConnectorManager(private val context: Context) {
     // "gemini-nano" no es un modelo que ese cliente admita. Además la clave era un placeholder, así
     // que la llamada sólo podía fallar... después de haber sacado una petición a la red.
     suspend fun aiEdgeProcesarLocal(promptCorto: String): String {
-        if (!esCredencialReal(AI_EDGE_KEY, "TU_API_KEY")) {
+        if (!esCredencialPresente(aiEdgeKey, "TU_API_KEY")) {
             return "[AI EDGE NO USADO] No hay credencial de Gemini API configurada y, aunque la " +
                     "hubiera, este camino es una llamada de red: no ejecuta ningún modelo dentro del " +
                     "teléfono. La inferencia local de CLAW pasa por el runtime HTTP configurado."
@@ -102,7 +107,7 @@ class AppConnectorManager(private val context: Context) {
         return try {
             val model = GenerativeModel(
                 modelName = "gemini-pro",
-                apiKey = AI_EDGE_KEY
+                apiKey = aiEdgeKey
             )
             val response = model.generateContent(promptCorto)
             response.text ?: "La API de Gemini no devolvió texto (respuesta remota, no local)."
@@ -115,7 +120,7 @@ class AppConnectorManager(private val context: Context) {
     fun notionCrearPagina(titulo: String, callback: (Boolean, String) -> Unit) {
         val json = """
             {
-                "parent": { "database_id": "$NOTION_DATABASE_ID" },
+                "parent": { "database_id": "$notionDatabaseId" },
                 "properties": {
                     "Name": { "title": [ { "text": { "content": "$titulo" } } ] }
                 }
@@ -124,7 +129,7 @@ class AppConnectorManager(private val context: Context) {
 
         val request = Request.Builder()
             .url("https://api.notion.com/v1/pages")
-            .addHeader("Authorization", "Bearer $NOTION_TOKEN")
+            .addHeader("Authorization", "Bearer $notionToken")
             .addHeader("Notion-Version", "2022-06-28")
             .addHeader("Content-Type", "application/json")
             .post(json.toRequestBody("application/json".toMediaType()))
@@ -144,7 +149,7 @@ class AppConnectorManager(private val context: Context) {
     fun githubVerRepositorios(callback: (Boolean, String) -> Unit) {
         val request = Request.Builder()
             .url("https://api.github.com/user/repos")
-            .addHeader("Authorization", "token $GITHUB_TOKEN")
+            .addHeader("Authorization", "token $githubToken")
             .addHeader("Accept", "application/vnd.github.v3+json")
             .get()
             .build()
