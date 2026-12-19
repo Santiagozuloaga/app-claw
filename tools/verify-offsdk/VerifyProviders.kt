@@ -4,6 +4,7 @@ import com.example.clawcode.engine.OllamaChatMessage
 import com.example.clawcode.engine.OllamaChatRequest
 import com.example.clawcode.engine.OpenAiCompatibleClient
 import com.example.clawcode.engine.ProveedorInferencia
+import com.example.clawcode.engine.mismoOrigenHttp
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
@@ -184,6 +185,44 @@ fun main() {
         )
 
         println()
+        println("--- una clave pertenece al origen HTTP que la creó ---")
+        val ajeno = ServidorFalso()
+        ajeno.cuerpoModelos = """{"object":"list","data":[{"id":"modelo-ajeno"}]}"""
+        ajeno.start()
+        try {
+            val limitado = OpenAiCompatibleClient(apiKey = "clave-origen", apiKeyHostUrl = srv.url())
+            srv.cuerpoModelos = """{"object":"list","data":[{"id":"modelo-origen"}]}"""
+            runBlocking { limitado.listCompletionModels(srv.url()) }
+            check(
+                "OP-10c el catálogo del origen sí recibe su clave",
+                srv.ultimaAuthorization == "Bearer clave-origen",
+                "${srv.ultimaAuthorization}"
+            )
+            runBlocking { limitado.listCompletionModels(ajeno.url()) }
+            check(
+                "OP-10d el catálogo de otro origen no recibe esa clave",
+                ajeno.ultimaAuthorization == null,
+                "${ajeno.ultimaAuthorization}"
+            )
+            runBlocking { limitado.chat(peticion("hola").copy(hostUrl = ajeno.url())) }
+            check(
+                "OP-10e el chat de otro origen tampoco recibe esa clave",
+                ajeno.ultimaAuthorization == null,
+                "${ajeno.ultimaAuthorization}"
+            )
+            check(
+                "OP-10f la igualdad de origen normaliza esquema, mayúsculas y puerto por defecto",
+                mismoOrigenHttp("HTTP://EXAMPLE.COM:80/runtime", "http://example.com") &&
+                    mismoOrigenHttp("https://example.com:443", "HTTPS://EXAMPLE.COM/") &&
+                    !mismoOrigenHttp("http://example.com:0", "http://example.com") &&
+                    !mismoOrigenHttp("https://example.com", "http://example.com"),
+                "normalización y rechazo de origen inválido comprobados"
+            )
+        } finally {
+            ajeno.stop()
+        }
+
+        println()
         println("--- errores que no se disfrazan de éxito ---")
         srv.codigoChat = 401
         srv.cuerpoChat = "{\"error\":{\"message\":\"invalid api key\"}}"
@@ -257,6 +296,168 @@ fun main() {
         )
     } finally {
         srv.stop()
+    }
+
+    println()
+    println("=== D2: el MOTOR elige proveedor según la config (no sólo el cliente) ===")
+    // Hasta aquí el puerto estaba probado a nivel de cliente. Lo que de verdad prometía D2 es que
+    // `ClawEngine` deje de depender del tipo concreto, y eso no se prueba construyendo un cliente
+    // a mano: se prueba sembrando una config y exigiendo que el turno salga por ese backend.
+    run {
+        val srv = ServidorFalso()
+        srv.start()
+        try {
+            val store = com.example.clawcode.core.storage.InMemoryOllamaConfigStore()
+            store.save(
+                com.example.clawcode.data.model.OllamaConfig(
+                    hostUrl = srv.url(),
+                    modelName = "gpt-4o-mini",
+                    proveedor = com.example.clawcode.data.model.OllamaConfig.PROVEEDOR_OPENAI,
+                    apiKey = "clave-del-motor",
+                    isConnected = false
+                )
+            )
+            val engine = com.example.clawcode.engine.ClawEngine(configStore = store)
+
+            check(
+                "OP-21 el motor reporta el proveedor de la config, no el de fábrica",
+                engine.nombreProveedorActivo() == "openai-compatible",
+                engine.nombreProveedorActivo()
+            )
+            kotlinx.coroutines.runBlocking { engine.sendChatMessage("hola motor", null, null, null) }
+            check(
+                "OP-22 el turno se sirvió por /v1/chat/completions con la clave guardada",
+                srv.ultimoCuerpo.contains("gpt-4o-mini") && srv.ultimaAuthorization == "Bearer clave-del-motor",
+                "auth=${srv.ultimaAuthorization}"
+            )
+            val burbuja = engine.chatMessages.value.lastOrNull { it.sender == "JARVIS" }?.text.orEmpty()
+            check(
+                "OP-23 lo que se muestra es la respuesta del proveedor elegido",
+                burbuja.contains("Hola, Santiago"),
+                burbuja.take(60)
+            )
+
+            // Cambiar la clave tiene que reconstruir el cliente: si el caché se hiciera sólo por
+            // nombre de proveedor, el motor seguiría enviando la credencial vieja para siempre.
+            check(
+                "OP-24 updateOllamaConfig persiste proveedor y clave",
+                engine.updateOllamaConfig(
+                    srv.url(), "gpt-4o-mini", "https://api.openclaw.io/v1/whatsapp/webhook",
+                    false, com.example.clawcode.data.model.OllamaConfig.PROVEEDOR_OPENAI, "clave-nueva"
+                ) && store.load()?.apiKey == "clave-nueva",
+                store.load()?.apiKey ?: "null"
+            )
+            srv.ultimoCuerpo = ""
+            kotlinx.coroutines.runBlocking { engine.sendChatMessage("otra vez", null, null, null) }
+            check(
+                "OP-25 con la clave nueva se construyó otro cliente (no reutilizó el viejo)",
+                srv.ultimaAuthorization == "Bearer clave-nueva",
+                "${srv.ultimaAuthorization}"
+            )
+            val hostEquivalente = srv.url().replace("http://", "HTTP://") + "/"
+            check(
+                "OP-25b cambiar sólo la representación del mismo origen conserva la clave",
+                engine.updateOllamaConfig(
+                    hostEquivalente, "gpt-4o-mini", "https://api.openclaw.io/v1/whatsapp/webhook",
+                    false, com.example.clawcode.data.model.OllamaConfig.PROVEEDOR_OPENAI, null
+                ) && engine.ollamaConfig.value.apiKey == "clave-nueva",
+                "host=${engine.ollamaConfig.value.hostUrl} clave=${engine.ollamaConfig.value.apiKey.ifEmpty { "vacía" }}"
+            )
+
+            // Un proveedor inexistente no puede guardarse: la UI necesita poder decir "no se guardó".
+            check(
+                "OP-26 un proveedor inválido se rechaza y no se persiste",
+                !engine.updateOllamaConfig(srv.url(), "gpt-4o-mini", "w", false, "grok-local", null) &&
+                        store.load()?.proveedor == com.example.clawcode.data.model.OllamaConfig.PROVEEDOR_OPENAI,
+                "sigue=${store.load()?.proveedor}"
+            )
+            check(
+                "OP-27 el rechazo se lee en la consola, no sólo en un código de retorno",
+                engine.consoleLogs.value.any {
+                    it.message.contains("[NO GUARDADO]") && it.message.contains("grok-local")
+                },
+                engine.consoleLogs.value.lastOrNull()?.message?.take(70) ?: "sin logs"
+            )
+        } finally {
+            srv.stop()
+        }
+    }
+
+    println()
+    println("=== D2: config que NO pide OpenAI sigue hablando por el camino de siempre ===")
+    run {
+        val srv = ServidorFalso()
+        srv.start()
+        try {
+            val store = com.example.clawcode.core.storage.InMemoryOllamaConfigStore()
+            // Mismo host, pero proveedor de fábrica: /v1 existe en el servidor falso, así que si el
+            // motor se confundiera de proveedor lo veríamos aquí y no en un teléfono.
+            store.save(
+                com.example.clawcode.data.model.OllamaConfig(
+                    hostUrl = srv.url(),
+                    modelName = "qwen2.5:0.5b",
+                    isConnected = false
+                )
+            )
+            val engine = com.example.clawcode.engine.ClawEngine(configStore = store)
+            check(
+                "OP-28 sin pedir otro proveedor el motor sigue siendo Ollama",
+                engine.nombreProveedorActivo() == "ollama",
+                engine.nombreProveedorActivo()
+            )
+            kotlinx.coroutines.runBlocking { engine.sendChatMessage("hola", null, null, null) }
+            check(
+                "OP-29 y no tocó /v1/chat/completions",
+                srv.ultimoCuerpo.isEmpty(),
+                "cuerpo recibido=${srv.ultimoCuerpo.take(40)}"
+            )
+            check(
+                "OP-30 el fallo se declara, no se rellena con texto de la app",
+                engine.chatMessages.value.lastOrNull { it.sender == "JARVIS" }?.text
+                    ?.contains("NO se procesó") == true,
+                engine.chatMessages.value.lastOrNull { it.sender == "JARVIS" }?.text?.take(70) ?: "vacio"
+            )
+        } finally {
+            srv.stop()
+        }
+    }
+
+    println()
+    println("=== D2: al releer del disco, un proveedor inválido no deja el motor sin cliente ===")
+    run {
+        android.content.FakePrefsDisk.reset()
+        val codec = com.example.clawcode.core.storage.AesGcmSecretCodec(
+            javax.crypto.KeyGenerator.getInstance("AES").apply { init(128) }.generateKey()
+        )
+        fun nuevoStore() = com.example.clawcode.core.storage.PrefsOllamaConfigStore(
+            android.content.FakePrefsDisk.open("claw_ollama_config"),
+            codec
+        )
+        val disco = nuevoStore()
+        disco.save(
+            com.example.clawcode.data.model.OllamaConfig(
+                hostUrl = "http://127.0.0.1:11434",
+                modelName = "qwen2.5:0.5b",
+                proveedor = "openai-compatible",
+                apiKey = "k-de-disco"
+            )
+        )
+        check(
+            "OP-31 proveedor y clave sobreviven al reinicio",
+            nuevoStore().load()
+                ?.let { it.proveedor == "openai-compatible" && it.apiKey == "k-de-disco" } == true,
+            nuevoStore().load()?.proveedor ?: "null"
+        )
+        // Simular el XML editado a mano (o escrito por una build vieja): el valor sin sentido no
+        // puede dejar el motor sin backend.
+        val cruda = android.content.FakePrefsDisk.open("claw_ollama_config")
+        cruda.edit().putString("proveedor", "litert-embebido").apply()
+        val releido = nuevoStore().load()
+        check(
+            "OP-32 un proveedor inválido en disco cae al de fábrica en lugar de romperse",
+            releido?.proveedor == "ollama",
+            "leido=${releido?.proveedor}"
+        )
     }
 
     println(if (failures == 0) "RESULTADO PROVEEDORES: 0 FAIL" else "RESULTADO PROVEEDORES: $failures FAIL")

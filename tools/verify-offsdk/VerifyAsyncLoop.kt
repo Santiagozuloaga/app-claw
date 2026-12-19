@@ -2,17 +2,27 @@ package verify
 
 import android.content.Context
 import com.example.clawcode.core.storage.InMemoryOllamaConfigStore
+import com.example.clawcode.data.model.Priority
 import com.example.clawcode.data.model.TaskStatus
 import com.example.clawcode.engine.ClawEngine
 import com.example.clawcode.engine.MobileActionEngine
+import com.example.clawcode.engine.OllamaChatReply
+import com.example.clawcode.engine.OllamaChatRequest
+import com.example.clawcode.engine.OllamaModelFootprint
+import com.example.clawcode.engine.OllamaModelInfo
+import com.example.clawcode.engine.ProveedorInferencia
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -35,15 +45,24 @@ private fun check(name: String, condition: Boolean, detail: String) {
 private const val WEBHOOK = "https://api.openclaw.io/v1/whatsapp/webhook"
 private const val MODEL = "modelodepega:1"
 
-private class AgentOllama(val sleepMs: Long) {
+private class AgentOllama(
+    val sleepMs: Long,
+    private val responseGate: CountDownLatch? = null,
+    private val snapshotAlRecibir: () -> String = { "" }
+) {
     val prompts = Collections.synchronizedList(mutableListOf<String>())
     val firstChatAt = AtomicLong(0L)
+    val chatStarted = CountDownLatch(1)
+    val estadoAlRecibir = AtomicReference("")
 
     val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         createContext("/api/chat") { exchange ->
             val body = exchange.requestBody.readBytes().decodeToString()
             if (firstChatAt.get() == 0L) firstChatAt.set(System.nanoTime())
             prompts.add(body)
+            estadoAlRecibir.set(snapshotAlRecibir())
+            chatStarted.countDown()
+            responseGate?.await()
             Thread.sleep(sleepMs)
             respond(exchange, 200, CHAT_REPLY)
         }
@@ -74,12 +93,56 @@ private fun engineFor(host: String): ClawEngine {
     return engine
 }
 
+private class ProveedorEnProceso(private val fallar: Boolean = false) : ProveedorInferencia {
+    val prompts = Collections.synchronizedList(mutableListOf<String>())
+    override val nombre: String = "proveedor-de-prueba"
+
+    override suspend fun chat(
+        request: OllamaChatRequest,
+        onToken: ((String) -> Unit)?
+    ): Result<OllamaChatReply> {
+        prompts.add(request.userText)
+        if (fallar) return Result.failure(IllegalStateException("runtime de prueba caído"))
+        return Result.success(
+            OllamaChatReply(
+                text = "Análisis del modelo: la acción del sistema falló.",
+                model = request.model,
+                thinking = "",
+                promptTokens = request.userText.length / 4,
+                completionTokens = 8,
+                tokensPerSecond = 10f,
+                latencyMs = 1L,
+                stopReason = "stop"
+            )
+        )
+    }
+
+    override suspend fun listCompletionModels(hostUrl: String): Result<List<OllamaModelInfo>> =
+        Result.success(emptyList())
+
+    override suspend fun loadedModelFootprint(hostUrl: String, model: String): Result<OllamaModelFootprint> =
+        Result.failure(UnsupportedOperationException("sin huella"))
+}
+
+private fun engineConProveedor(proveedor: ProveedorInferencia): ClawEngine =
+    ClawEngine(
+        ollamaClient = proveedor,
+        configStore = InMemoryOllamaConfigStore()
+    ).apply {
+        updateOllamaConfig("http://127.0.0.1:11434", MODEL, WEBHOOK, false)
+    }
+
 fun main() = runBlocking {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     println("=== AL-1: el modelo local participa realmente en el bucle asíncrono ===")
-    val fake = AgentOllama(700)
+    val releaseResponse = CountDownLatch(1)
+    val motorRef = AtomicReference<ClawEngine?>(null)
+    val fake = AgentOllama(0, releaseResponse) {
+        motorRef.get()?.tasks?.value?.firstOrNull()?.let { "${it.status}@${it.progress}" }.orEmpty()
+    }
     val engine = engineFor(fake.baseUrl)
+    motorRef.set(engine)
     var halfProgressAt = 0L
     scope.launch {
         engine.tasks.collect { tasks ->
@@ -88,9 +151,21 @@ fun main() = runBlocking {
         }
     }
     delay(200)
-    val startedAt = System.currentTimeMillis()
-    engine.runAsyncAgentTaskLoop("enciende la linterna", MobileActionEngine(Context()))
-    val elapsed = System.currentTimeMillis() - startedAt
+    val turno = scope.async {
+        engine.runAsyncAgentTaskLoop("EXECUTA:linterna", MobileActionEngine(Context()))
+    }
+    // Ventana acotada y holgada: la batería completa compite por CPU con otros procesos y el
+    // arranque puede tardar; lo que se mide es la espera del runtime, no la latencia del arranque.
+    val runtimeRecibido = fake.chatStarted.await(60, TimeUnit.SECONDS)
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+    while (halfProgressAt == 0L && System.nanoTime() < deadline) delay(10)
+    val estadoEnLaPeticion = fake.estadoAlRecibir.get()
+    val tareaEsperando = estadoEnLaPeticion == "RUNNING@0.5" &&
+            engine.tasks.value.firstOrNull()?.let {
+                it.status == TaskStatus.RUNNING && it.progress == 0.5f
+            } == true
+    releaseResponse.countDown()
+    turno.await()
     delay(200)
 
     check("el bucle preguntó al modelo (1 petición real)", fake.prompts.size == 1,
@@ -107,12 +182,9 @@ fun main() = runBlocking {
     check("el progreso de 0.5 ocurre ANTES de consultar el modelo",
         halfProgressAt != 0L && fake.firstChatAt.get() != 0L && halfProgressAt < fake.firstChatAt.get(),
         "mitad=<${halfProgressAt}> chat=<${fake.firstChatAt.get()}>")
-    // Relativo a lo que el propio runtime tardó: si la máquina está cargada, las dos cifras crecen
-    // juntas y la aserción no se vuelve intermitente. El límite alto sigue teniendo dientes porque
-    // los delay() coreografiados que se eliminaron sumaban ~5000 ms extra.
-    check("el turno espera al runtime sin duraciones de relleno",
-        elapsed >= fake.sleepMs && elapsed < fake.sleepMs + 3_000L,
-        "duración=${elapsed}ms, runtime=${fake.sleepMs}ms")
+    check("el bucle espera la respuesta del runtime y no completa antes",
+        runtimeRecibido && tareaEsperando,
+        "runtimeRecibido=$runtimeRecibido estadoEnLaPeticion=$estadoEnLaPeticion tareaEnEspera=$tareaEsperando")
     check("la tarea termina COMPLETED con progreso 1.0",
         engine.tasks.value.first().status == TaskStatus.COMPLETED && engine.tasks.value.first().progress == 1.0f,
         "estado=${engine.tasks.value.first().status} progreso=${engine.tasks.value.first().progress}")
@@ -144,7 +216,7 @@ fun main() = runBlocking {
     println()
     println("=== AL-3: runtime caído -> la acción del SO NO se pierde y no se inventa el análisis ===")
     val dead = engineFor("http://127.0.0.1:11499")
-    runBlocking { dead.runAsyncAgentTaskLoop("enciende la linterna", MobileActionEngine(Context())) }
+    runBlocking { dead.runAsyncAgentTaskLoop("EXECUTA:linterna", MobileActionEngine(Context())) }
     val deadTask = dead.tasks.value.first()
     check("la tarea sigue completándose", deadTask.status == TaskStatus.COMPLETED, "estado=${deadTask.status}")
     check("la acción del dispositivo se ejecutó igual",
@@ -178,7 +250,7 @@ fun main() = runBlocking {
             delay(40)
         }
     }
-    engine2.runAsyncAgentTaskLoop("sube el brillo", MobileActionEngine(Context()))
+    engine2.runAsyncAgentTaskLoop("EXECUTA:brillo", MobileActionEngine(Context()))
     // Se observa hasta que el estado se apague, con tope, en vez de dormir una cifra fijada a ojo.
     val waitCap = System.currentTimeMillis() + 5_000L
     while (!cleared.get() && System.currentTimeMillis() < waitCap) delay(50)
@@ -188,6 +260,98 @@ fun main() = runBlocking {
         sawWaiting.count { it != null } >= 2, "muestras=${sawWaiting.count { it != null }}")
     check("y lo apaga al terminar", engine2.chatAwaitingRuntime.value == null,
         "final=${engine2.chatAwaitingRuntime.value}")
+
+    println()
+    println("=== AL-5: acción fallida + modelo -> ERROR, sin ejecución inventada ===")
+    val proveedor = ProveedorEnProceso()
+    val engine5 = engineConProveedor(proveedor)
+    engine5.runAsyncAgentTaskLoop("FALLA:lee una imagen", MobileActionEngine(Context()))
+    val tareaFallida = engine5.tasks.value.first()
+    check("una acción fallida termina ERROR aunque el modelo responda",
+        tareaFallida.status == TaskStatus.ERROR && tareaFallida.progress == 0.5f,
+        "estado=${tareaFallida.status} progreso=${tareaFallida.progress}")
+    check("el prompt del modelo recibe el fracaso y prohíbe afirmar ejecución",
+        proveedor.prompts.single().contains("intentada y FALLIDA") &&
+                proveedor.prompts.single().contains("No afirmes que se ejecutó"),
+        proveedor.prompts.single().take(220))
+    check("la tarea registra MOBILE_ACTION_FAILED y no MOBILE_ACTION_EXECUTED",
+        tareaFallida.logs.any { it.contains("[MOBILE_ACTION_FAILED]") } &&
+                tareaFallida.logs.none { it.contains("[MOBILE_ACTION_EXECUTED]") },
+        tareaFallida.logs.first().take(180))
+    check("la consola nombra el proveedor real en vez de escribir Ollama fijo",
+        engine5.consoleLogs.value.any {
+            it.message.contains("inferencia REAL vía proveedor-de-prueba")
+        },
+        engine5.consoleLogs.value.last { it.message.contains("MODEL_RESPONSE_GENERATED") }.message.take(180))
+    check("la memoria guarda Fallido y no Completado",
+        engine5.memories.value.first().value.startsWith("Fallido ") &&
+                !engine5.memories.value.first().value.startsWith("Completado "),
+        engine5.memories.value.first().value.take(180))
+
+    println()
+    println("=== AL-6: acción fallida + runtime caído -> ERROR y progreso 0 ===")
+    val proveedorCaido = ProveedorEnProceso(fallar = true)
+    val engine6 = engineConProveedor(proveedorCaido)
+    engine6.runAsyncAgentTaskLoop("FALLA:lee una imagen", MobileActionEngine(Context()))
+    val tareaDobleFallo = engine6.tasks.value.first()
+    check("doble fallo termina ERROR y no avanza como trabajo completado",
+        tareaDobleFallo.status == TaskStatus.ERROR && tareaDobleFallo.progress == 0.0f,
+        "estado=${tareaDobleFallo.status} progreso=${tareaDobleFallo.progress}")
+    check("la reserva dice que la acción no se ejecutó",
+        tareaDobleFallo.logs.last().contains("NO ejecutada") &&
+                tareaDobleFallo.logs.none { it.contains("[MOBILE_ACTION_EXECUTED]") },
+        tareaDobleFallo.logs.last().take(180))
+    check("la consola y la memoria conservan el doble fallo",
+        engine6.consoleLogs.value.any { it.message.contains("[ASYNC_AGENT_ACTION_FAILED]") } &&
+                engine6.memories.value.first().value.startsWith("Fallido ") &&
+                engine6.memories.value.first().value.contains("runtime no respondió"),
+        engine6.memories.value.first().value.take(180))
+
+    println()
+    println("=== AL-7: el botón «Ejecutar» de una tarea ejecuta de verdad ===")
+    val proveedorTarea = ProveedorEnProceso()
+    val motorTarea = engineConProveedor(proveedorTarea)
+    motorTarea.addTask("EXECUTA:linterna", "tarea de prueba", "JARVIS", Priority.HIGH)
+    val idTarea = motorTarea.tasks.value.first().id
+    val ejecutado = motorTarea.runTask(idTarea, MobileActionEngine(Context()))
+    val tareaEjecutada = motorTarea.tasks.value.first { it.id == idTarea }
+    check("ejecutar una tarea devuelve true y no crea una segunda",
+        ejecutado && motorTarea.tasks.value.count { it.id == idTarea } == 1,
+        "ejecutado=$ejecutado tareas=${motorTarea.tasks.value.size}")
+    check("la tarea queda COMPLETED cuando la acción y la evidencia son válidas",
+        tareaEjecutada.status == TaskStatus.COMPLETED && tareaEjecutada.progress == 1.0f,
+        "estado=${tareaEjecutada.status} progreso=${tareaEjecutada.progress}")
+    check("el registro dice que empezó y que la evidencia fue aceptada",
+        tareaEjecutada.logs.any { it.contains("[TASK_STARTED]") } &&
+                tareaEjecutada.logs.any { it.contains("[TASK_EVIDENCE_ACCEPTED]") },
+        tareaEjecutada.logs.last().take(180))
+    check("la respuesta del modelo queda en la tarea",
+        tareaEjecutada.logs.any { it.contains("[TASK_RESULT]") && it.contains("Análisis del modelo") },
+        tareaEjecutada.logs.last().take(180))
+
+    println()
+    println("=== AL-8: ejecutar una tarea que no existe no inventa nada ===")
+    val inexistente = motorTarea.runTask("task-inexistente", MobileActionEngine(Context()))
+    check("devuelve false", !inexistente, "resultado=$inexistente")
+    check("y lo dice en consola en vez de fingir una ejecución",
+        motorTarea.consoleLogs.value.any { it.message.contains("[NO EXISTE]") },
+        motorTarea.consoleLogs.value.last { it.sender == "TASK_EXECUTOR" }.message.take(140))
+
+    println()
+    println("=== AL-9: sin motor de acciones la acción no se inventa ===")
+    val motorSinAcciones = engineConProveedor(ProveedorEnProceso())
+    motorSinAcciones.addTask("EXECUTA:linterna", "tarea sin motor", "JARVIS", Priority.HIGH)
+    val idSinAcciones = motorSinAcciones.tasks.value.first().id
+    motorSinAcciones.runTask(idSinAcciones, null)
+    val tareaSinAcciones = motorSinAcciones.tasks.value.first { it.id == idSinAcciones }
+    check("sin motor de acciones la acción falla y la evidencia no permite completar",
+        tareaSinAcciones.status == TaskStatus.ERROR && tareaSinAcciones.progress == 0.5f,
+        "estado=${tareaSinAcciones.status} progreso=${tareaSinAcciones.progress}")
+    check("el registro declara el fallo de acción y no publica aceptación",
+        tareaSinAcciones.logs.any { it.contains("[MOBILE_ACTION_FAILED]") } &&
+                tareaSinAcciones.logs.any { it.contains("[TASK_EVIDENCE_FAILED]") } &&
+                tareaSinAcciones.logs.none { it.contains("[TASK_EVIDENCE_ACCEPTED]") },
+        tareaSinAcciones.logs.last().take(180))
 
     fake.stop(); fake2.stop(); scope.cancel()
 

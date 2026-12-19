@@ -83,18 +83,12 @@ fun UnifiedConsoleScreen(viewModel: ClawViewModel) {
     }
 
     val errorLogsCount = remember(consoleLogs) {
-        consoleLogs.count { log ->
-            val msg = log.message.uppercase()
-            msg.contains("ERROR") || msg.contains("FAIL") || msg.contains("FALLO") || msg.contains("WARN") || msg.contains("EXCEPTION")
-        }
+        consoleLogs.count { it.esErrorReal() }
     }
 
     val filteredLogs = remember(consoleLogs, selectedFilter) {
         when (selectedFilter) {
-            "FALLOS" -> consoleLogs.filter { log ->
-                val msg = log.message.uppercase()
-                msg.contains("ERROR") || msg.contains("FAIL") || msg.contains("FALLO") || msg.contains("WARN") || msg.contains("EXCEPTION")
-            }
+            "FALLOS" -> consoleLogs.filter { it.esErrorReal() }
             "ACCIONES" -> consoleLogs.filter { log ->
                 log.sender.contains("Action", ignoreCase = true) || log.message.contains("Intent", ignoreCase = true) || log.message.contains("Hook", ignoreCase = true)
             }
@@ -363,7 +357,8 @@ fun UnifiedConsoleScreen(viewModel: ClawViewModel) {
                 // (OllamaConfig.modelName) y su host.
                 "/agent model" to "Ver el modelo HTTP configurado (Ollama host + nombre)",
                 "/agent tasks" to "Ver cola de tareas del agente",
-                "/bridge test" to "Simular webhook entrante de WhatsApp",
+                "/bridge test" to "Sondear un turno real contra el runtime configurado",
+                "/mision" to "Misión con contrato JSON (permisos → modelo → acción → evidencia)",
                 "/diag error" to "Simular fallo de Intent (Probador)",
                 "/sys clear" to "Limpiar logs de consola"
             ).filter { it.first.contains(inputText, ignoreCase = true) }
@@ -483,7 +478,7 @@ fun TelemetryMiniChip(title: String, value: String, accentColor: Color, modifier
 @Composable
 fun DiagnosticLogCard(log: ConsoleLog) {
     val msgUpper = log.message.uppercase()
-    val isError = msgUpper.contains("ERROR") || msgUpper.contains("FAIL") || msgUpper.contains("FALLO") || msgUpper.contains("EXCEPTION")
+    val isError = log.esErrorReal()
     val isWarning = msgUpper.contains("WARN") || msgUpper.contains("TIMEOUT") || msgUpper.contains("FALLBACK")
     val isAction = log.sender.contains("Action", ignoreCase = true) || msgUpper.contains("INTENT") || msgUpper.contains("HOOK")
 

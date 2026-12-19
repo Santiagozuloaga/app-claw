@@ -21,17 +21,24 @@ import com.example.clawcode.core.storage.DiskSpaceManager
 import com.example.clawcode.core.storage.StorageOverview
 import com.example.clawcode.ui.theme.*
 import com.example.clawcode.viewmodel.ClawViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
     val context = LocalContext.current
     val diskSpaceManager = remember { DiskSpaceManager(context) }
-    var storageOverview by remember { mutableStateOf(diskSpaceManager.getStorageOverview()) }
+    val scope = rememberCoroutineScope()
+    // null = midiendo. El recorrido de carpetas iba en el hilo principal y congelaba la pantalla.
+    var storageOverview by remember { mutableStateOf<StorageOverview?>(null) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
 
     fun refreshStorage() {
-        storageOverview = diskSpaceManager.getStorageOverview()
+        scope.launch { storageOverview = withContext(Dispatchers.IO) { diskSpaceManager.getStorageOverview() } }
     }
+
+    LaunchedEffect(Unit) { refreshStorage() }
 
     Column(
         modifier = Modifier
@@ -82,7 +89,7 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
             }
         }
 
-        // Vivo V25 & Storage Banner Notice
+        // Banner del dispositivo y el almacenamiento
         Surface(
             color = DarkSurface,
             shape = RoundedCornerShape(14.dp),
@@ -94,7 +101,9 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
                     Icon(Icons.Default.Info, contentDescription = "Info", tint = NeonSecondary, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Información de Peso y Datos (Vivo V25 / Android)",
+                        // El nombre del aparato estaba escrito a mano y ademas mal: la cabecera decia
+                        // un modelo que no es el de este telefono. Se lee del propio Build.
+                        text = "Información de Peso y Datos (${android.os.Build.MODEL} / Android ${android.os.Build.VERSION.RELEASE})",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = NeonSecondary
@@ -112,6 +121,12 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
             }
         }
 
+        val ov = storageOverview
+        if (ov == null) {
+            Text("Midiendo las carpetas de la app…", fontSize = 12.sp, color = TextMuted)
+            return@Column
+        }
+
         // Main Storage Breakdown Card
         Surface(
             color = DarkSurface,
@@ -127,8 +142,8 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
                 ) {
                     Text("Resumen de Memoria en Disco", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = NeonEmerald)
                     Text(
-                        if (storageOverview.freeDeviceStorageGb >= 0f)
-                            "${String.format("%.1f", storageOverview.freeDeviceStorageGb)} GB libres en el dispositivo"
+                        if (ov.freeDeviceStorageGb >= 0f)
+                            "${String.format("%.1f", ov.freeDeviceStorageGb)} GB libres en el dispositivo"
                         else "Almacenamiento libre sin medir",
                         fontSize = 11.sp,
                         color = TextMuted
@@ -137,7 +152,7 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
 
                 // Antes el gestor caía en 16.4/128.0 GB "típicos" si StatFs fallaba y aquí se
                 // mostraban como medidos. Ahora -1 significa sin medir y se dice tal cual.
-                if (storageOverview.totalDeviceStorageGb < 0f) {
+                if (ov.totalDeviceStorageGb < 0f) {
                     Text(
                         text = "StatFs no devolvió la capacidad del dispositivo: las cifras de GB no " +
                                 "están disponibles. Los MB de Modelos/Caché/Datos sí son suma real de archivos.",
@@ -151,21 +166,21 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
                 // Antes: (totalUsedMb / 5000f).coerceIn(0.05f, 1f). 5000 MB era una capacidad inventada
                 // y el suelo 0.05 pintaba uso aunque la carpeta estuviera vacía. Ahora la fracción real
                 // de uso de la app sobre la capacidad que StatFs declara (totalDeviceStorageGb).
-                val totalUsedMb = storageOverview.modelsStorageMb + storageOverview.cacheStorageMb + storageOverview.internalDataStorageMb
-                val capacidadDeclaradaMb = storageOverview.totalDeviceStorageGb * 1024f
+                val totalUsedMb = ov.modelsStorageMb + ov.cacheStorageMb + ov.internalDataStorageMb
+                val capacidadDeclaradaMb = ov.totalDeviceStorageGb * 1024f
                 val fraccionDeUso = if (capacidadDeclaradaMb > 0f) {
                     (totalUsedMb / capacidadDeclaradaMb).coerceIn(0f, 1f)
                 } else 0f
                 LinearProgressIndicator(
-                    progress = fraccionDeUso,
+                    progress = { fraccionDeUso },
                     modifier = Modifier.fillMaxWidth().height(8.dp),
                     color = NeonEmerald,
                     trackColor = DarkBackground
                 )
                 Text(
-                    text = if (storageOverview.totalDeviceStorageGb >= 0f)
+                    text = if (ov.totalDeviceStorageGb >= 0f)
                         "Uso de la app (${String.format("%.1f", totalUsedMb)} MB) sobre los " +
-                            "${String.format("%.1f", storageOverview.totalDeviceStorageGb)} GB declarados por StatFs."
+                            "${String.format("%.1f", ov.totalDeviceStorageGb)} GB declarados por StatFs."
                     else
                         "Uso de la app: ${String.format("%.1f", totalUsedMb)} MB. Capacidad total del " +
                             "dispositivo sin medir, así que el porcentaje no está disponible.",
@@ -179,22 +194,22 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
                 ) {
                     StorageMetricBadge(
                         label = "Modelos GGUF",
-                        value = "${String.format("%.1f", storageOverview.modelsStorageMb)} MB",
+                        value = "${String.format("%.1f", ov.modelsStorageMb)} MB",
                         color = NeonEmerald
                     )
                     StorageMetricBadge(
                         label = "Caché Temporal",
-                        value = "${String.format("%.1f", storageOverview.cacheStorageMb)} MB",
+                        value = "${String.format("%.1f", ov.cacheStorageMb)} MB",
                         color = WarningAmber
                     )
                     StorageMetricBadge(
                         label = "Datos Internos",
-                        value = "${String.format("%.1f", storageOverview.internalDataStorageMb)} MB",
+                        value = "${String.format("%.1f", ov.internalDataStorageMb)} MB",
                         color = NeonSecondary
                     )
                 }
 
-                Divider(color = DarkBorder)
+                HorizontalDivider(color = DarkBorder)
 
                 // Quick Action Buttons
                 Row(
@@ -203,9 +218,11 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
                 ) {
                     Button(
                         onClick = {
-                            val success = diskSpaceManager.clearCache()
-                            refreshStorage()
-                            actionMessage = if (success) "✓ Caché temporal eliminada exitosamente." else "Error al limpiar caché."
+                            scope.launch {
+                                val success = withContext(Dispatchers.IO) { diskSpaceManager.clearCache() }
+                                actionMessage = if (success) "✓ Caché temporal eliminada exitosamente." else "Error al limpiar caché."
+                                refreshStorage()
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = WarningAmber),
                         shape = RoundedCornerShape(10.dp),
@@ -232,13 +249,13 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
 
         // Installed Model Files Section
         Text(
-            text = "Archivos de Modelos Locales (${storageOverview.modelItems.size})",
+            text = "Archivos de Modelos Locales (${ov.modelItems.size})",
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
             color = TextPrimary
         )
 
-        if (storageOverview.modelItems.isEmpty()) {
+        if (ov.modelItems.isEmpty()) {
             Surface(
                 color = DarkSurface,
                 shape = RoundedCornerShape(12.dp),
@@ -256,7 +273,7 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
                 }
             }
         } else {
-            storageOverview.modelItems.forEach { modelItem ->
+            ov.modelItems.forEach { modelItem ->
                 Surface(
                     color = DarkSurface,
                     shape = RoundedCornerShape(12.dp),
@@ -279,9 +296,11 @@ fun DiskSpaceManagerScreen(viewModel: ClawViewModel) {
 
                         IconButton(
                             onClick = {
-                                val success = diskSpaceManager.deleteModel(modelItem.id)
-                                refreshStorage()
-                                actionMessage = if (success) "✓ Modelo '${modelItem.name}' eliminado." else "Error al eliminar modelo."
+                                scope.launch {
+                                    val success = withContext(Dispatchers.IO) { diskSpaceManager.deleteModel(modelItem.id) }
+                                    actionMessage = if (success) "✓ Modelo '${modelItem.name}' eliminado." else "Error al eliminar modelo."
+                                    refreshStorage()
+                                }
                             }
                         ) {
                             Icon(Icons.Default.Delete, contentDescription = "Eliminar", tint = RedError)

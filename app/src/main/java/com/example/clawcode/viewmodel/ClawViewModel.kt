@@ -12,11 +12,34 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-class ClawViewModel(application: Application) : AndroidViewModel(application) {
+class ClawViewModel private constructor(
+    application: Application,
+    private val memoryStore: com.example.clawcode.core.memory.MemoryStore
+) : AndroidViewModel(application) {
+
+    constructor(application: Application) : this(application, com.example.clawcode.core.memory.memoryStorePara(application))
+
+    companion object {
+        internal fun paraVerificacion(
+            application: Application,
+            memoryStore: com.example.clawcode.core.memory.MemoryStore
+        ) = ClawViewModel(application, memoryStore)
+    }
+
+    // Declarado antes que `engine`: ClawEngine carga el historial en su `init`, y el número de
+    // registros descartados en ESA lectura es lo que se consulta más abajo. Si el store se creara
+    // dentro de la llamada, no habría forma de leer el informe de esa carga.
+    private val chatStore = com.example.clawcode.core.storage.PrefsChatHistoryStore(application)
+
+    // Declarado antes que `engine`: el motor migra el hilo único a la primera conversación en su
+    // `init`, y necesita el almacén puesto en el constructor para poder hacerlo.
+    private val sesionesStore = com.example.clawcode.core.storage.PrefsSesionesChatStore(application)
 
     val engine = ClawEngine(
         configStore = com.example.clawcode.core.storage.PrefsOllamaConfigStore(application),
-        chatStore = com.example.clawcode.core.storage.PrefsChatHistoryStore(application)
+        chatStore = chatStore,
+        sesionesStore = sesionesStore,
+        stagingRoot = java.io.File(application.filesDir, "staging")
     )
     val mobileActionEngine = MobileActionEngine(application.applicationContext)
 
@@ -92,6 +115,25 @@ class ClawViewModel(application: Application) : AndroidViewModel(application) {
         null
     )
 
+    val sesiones = engine.sesiones.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        engine.sesiones.value
+    )
+
+    val sesionActiva = engine.sesionActiva.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        engine.sesionActiva.value
+    )
+
+    /** false = el motor rechazó el cambio (hay inferencia en vuelo) o no hay almacén de sesiones. */
+    fun nuevaSesion(): Boolean = engine.nuevaSesion()
+
+    fun abrirSesion(id: String): Boolean = engine.abrirSesion(id)
+
+    fun borrarSesion(id: String): Boolean = engine.borrarSesion(id)
+
     val hardwareTelemetry = engine.hardwareTelemetry.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
@@ -123,6 +165,34 @@ class ClawViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        // El collector no puede arrancar antes de load(): su emisión inicial vacía borraría la
+        // bóveda persistida. Si la lectura falla tampoco se escribe, para no destruir datos no leídos.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                engine.hidratarMemoria(memoryStore.load())
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                engine.informarFalloCargaMemoria(error.message ?: error.javaClass.simpleName)
+                return@launch
+            }
+
+            engine.memories.collect { actuales ->
+                try {
+                    memoryStore.saveAll(actuales)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    engine.informarFalloGuardadoMemoria(error.message ?: error.javaClass.simpleName)
+                }
+            }
+        }
+
+        // 3) El historial: si la lectura que hizo el motor al construirse descartó registros, se
+        // dice en la consola. Sin esto, un blob corrupto y un chat sin historial se veían idénticos
+        // en pantalla (ver PrefsChatHistoryStore.registrosDescartados).
+        informarDescartesDeHistorial()
+
         // Start periodic telemetry updates
         viewModelScope.launch {
             while (isActive) {
@@ -149,6 +219,26 @@ class ClawViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Añade una línea medida a la consola. `appendConsoleLog` del motor es privado y este es el
+     * único punto público que tiene; el nombre del método del motor viene de los logs de
+     * demostración, pero el texto que se escribe aquí no está simulado: el número lo contó el
+     * propio almacén de historial al decodificar el blob real de `claw_chat_history`.
+     */
+    private fun informarDescartesDeHistorial() {
+        // Con conversaciones, el hilo que se leyó es el de la sesión activa, no la clave legacy:
+        // preguntar por chatStore daría 0 justo cuando sí se perdió algo.
+        val descartados = engine.registrosDescartadosHistorial()
+        if (descartados > 0) {
+            engine.injectSimulatedLog(
+                "HISTORY_LOAD",
+                "[AVISO] El historial guardado tenía $descartados registro(s) ilegibles o de un " +
+                    "remitente que el motor no lee y no se devolvieron; el resto de los turnos se " +
+                    "restauró."
+            )
+        }
+    }
+
     fun performSearchGrounding(query: String) {
         viewModelScope.launch {
             engine.performSearchGrounding(query)
@@ -172,6 +262,45 @@ class ClawViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             engine.sendChatMessage(text, attachedFile, attachedImageUri, mobileActionEngine)
         }
+    }
+
+    /**
+     * Único consumidor del `ActivityResult` de la cámara. Escribe el PNG en el almacén externo de la
+     * app y le informa al chat los píxeles y los bytes que salieron del fichero; si no hubo imagen
+     * o la escritura falló, dice cuál de los dos pasó. No intenta analizar la foto: no hay OCR.
+     */
+    fun recibirCapturaDeCamara(bitmap: android.graphics.Bitmap?) {
+        if (bitmap == null) {
+            engine.notificarCapturaFallada("la pantalla de cámara se cerró sin devolver imagen")
+            return
+        }
+        val ancho = bitmap.width
+        val alto = bitmap.height
+        val directorio = getApplication<Application>().getExternalFilesDir(
+            android.os.Environment.DIRECTORY_PICTURES
+        )
+        if (directorio == null) {
+            bitmap.recycle()
+            engine.notificarCapturaFallada("el almacén externo de la app no está disponible en este dispositivo")
+            return
+        }
+        val fichero = java.io.File(directorio, "captura-${System.currentTimeMillis()}.png")
+        val escrita = runCatching {
+            java.io.FileOutputStream(fichero).use { salida ->
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, salida)
+            }
+        }
+        bitmap.recycle()
+        val fallo = escrita.exceptionOrNull()
+        if (fallo != null || !escrita.getOrDefault(false)) {
+            fichero.delete()
+            engine.notificarCapturaFallada(
+                "la cámara devolvió ${ancho}x${alto} px pero el PNG no se pudo escribir en " +
+                    "${fichero.absolutePath}: ${fallo?.message ?: "compress() devolvió false"}"
+            )
+            return
+        }
+        engine.notificarCapturaGuardada(fichero.absolutePath, fichero.length(), ancho, alto)
     }
 
     fun setSelectedAvatarId(avatarId: Int) {
@@ -272,9 +401,15 @@ class ClawViewModel(application: Application) : AndroidViewModel(application) {
         return Pair(actionName, result)
     }
 
-    fun updateOllamaConfig(hostUrl: String, modelName: String, webhookUrl: String, useFallback: Boolean) {
-        engine.updateOllamaConfig(hostUrl, modelName, webhookUrl, useFallback)
-    }
+    fun updateOllamaConfig(
+        hostUrl: String,
+        modelName: String,
+        webhookUrl: String,
+        useFallback: Boolean,
+        proveedor: String? = null,
+        apiKey: String? = null
+    ): Boolean =
+        engine.updateOllamaConfig(hostUrl, modelName, webhookUrl, useFallback, proveedor, apiKey)
 
     fun simulateWhatsAppIncoming(phoneName: String, messageText: String) {
         viewModelScope.launch {
@@ -286,10 +421,14 @@ class ClawViewModel(application: Application) : AndroidViewModel(application) {
         engine.addTask(title, description, agentName, priority)
     }
 
+    /** Lanza acción del SO, inferencia y verificación del artefacto antes de cerrar la tarea. */
     fun runTask(taskId: String) {
-        engine.runTask(taskId)
+        viewModelScope.launch {
+            engine.runTask(taskId, mobileActionEngine)
+        }
     }
 
+    /** Marca manual: no ejecuta nada y no guarda artefactos. El motor lo declara así. */
     fun completeTask(taskId: String) {
         engine.completeTask(taskId)
     }

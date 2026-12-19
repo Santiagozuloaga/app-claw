@@ -67,6 +67,9 @@ fun main() {
         afterFirst.cpuTotalJiffies == 1000L && afterFirst.cpuIdleJiffies == 800L &&
                 afterFirst.cpuUsagePercent == 0,
         "total=${afterFirst.cpuTotalJiffies} idle=${afterFirst.cpuIdleJiffies} carga=${afterFirst.cpuUsagePercent}")
+    check("la primera lectura no marca la CPU como medida",
+        !afterFirst.cpuUsageMeasured,
+        "cpuUsageMeasured=${afterFirst.cpuUsageMeasured}")
 
     // Segunda lectura: total pasa de 1000 a 2000 (+1000) y el tiempo ocioso de 800 a 1400 (+600)
     // -> 400 jiffies de trabajo sobre 1000 = 40 %.
@@ -74,6 +77,9 @@ fun main() {
     val afterSecond = SystemMonitor(context, statA.path).captureMetrics(afterFirst)
     check("el porcentaje sale de los deltas, no de un azar", afterSecond.cpuUsagePercent == 40,
         "carga=${afterSecond.cpuUsagePercent}% (esperado 40 %)")
+    check("el segundo sondeo sí marca la CPU como medida",
+        afterSecond.cpuUsageMeasured,
+        "cpuUsageMeasured=${afterSecond.cpuUsageMeasured}")
     check("la instantánea queda actualizada para el siguiente sondeo",
         afterSecond.cpuTotalJiffies == 2000L && afterSecond.cpuIdleJiffies == 1400L,
         "total=${afterSecond.cpuTotalJiffies} idle=${afterSecond.cpuIdleJiffies}")
@@ -82,6 +88,16 @@ fun main() {
     val afterIdle = SystemMonitor(context, statA.path).captureMetrics(afterSecond)
     check("sin delta de tiempo no hay carga nueva (se conserva)", afterIdle.cpuUsagePercent == 40,
         "${afterIdle.cpuUsagePercent}")
+    val afterReadFailure = SystemMonitor(context, missingProc.path).captureMetrics(afterSecond)
+    check("una lectura fallida conserva la última CPU medida sin inventar otra",
+        afterReadFailure.cpuUsageMeasured && afterReadFailure.cpuUsagePercent == 40,
+        "medida=${afterReadFailure.cpuUsageMeasured}; carga=${afterReadFailure.cpuUsagePercent}%")
+
+    statA.writeText(procStat(user = 300, system = 300, idle = 1600, iowait = 300))
+    val afterZeroLoad = SystemMonitor(context, statA.path).captureMetrics(afterReadFailure)
+    check("una CPU realmente al 0 % sigue marcada como medida",
+        afterZeroLoad.cpuUsagePercent == 0 && afterZeroLoad.cpuUsageMeasured,
+        "carga=${afterZeroLoad.cpuUsagePercent}%; medida=${afterZeroLoad.cpuUsageMeasured}")
 
     println()
     println("=== SM-4: un /proc/stat malformado no produce números falsos ===")

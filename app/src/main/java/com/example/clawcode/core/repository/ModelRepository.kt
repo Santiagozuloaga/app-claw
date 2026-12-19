@@ -7,6 +7,7 @@ import com.example.clawcode.core.manifest.ManifestParser
 import com.example.clawcode.core.model.DownloadStatus
 import com.example.clawcode.core.model.ModelDescriptor
 import com.example.clawcode.core.model.ModelDownloadProgress
+import com.example.clawcode.core.storage.ModelRuntimeConfigStore
 import com.example.clawcode.core.storage.ModelStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,16 +15,42 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+/**
+ * Catálogo y estado de los modelos GGUF que gestiona la pantalla Gestor de Modelos.
+ *
+ * Qué es real y qué no, medido en el código:
+ *  - El catálogo (`availableModels`) son tres manifiestos fijados a mano en [loadCatalog]. No hay
+ *    ningún índice remoto consultado: `ManifestParser` parsea esos literales y de ahí salen las
+ *    URLs de Hugging Face que usa [downloadManager].
+ *  - La instalación sí es real: [isModelInstalled] pregunta por el fichero `model.gguf` que escribe
+ *    `ModelDownloadManager`. Verifica siempre la talla y sólo verifica SHA-256 si el manifiesto lo
+ *    aporta; los tres descriptores de fábrica no lo traen, así que su contenido queda sin verificar.
+ *  - [runtimeConfig] se conserva en `SharedPreferences` mediante [ModelRuntimeConfigStore]: la
+ *    preferencia sobrevive al reinicio, pero eso NO la convierte en runtime. Ninguno de esos
+ *    parámetros llega a un inferencer —esta build no ejecuta pesos en el proceso—; el turno real se
+ *    construye con `JarvisModfile` y `OllamaConfig`.
+ *  - [setActiveModel] marca el modelo como activo *en esta app*: no carga nada. El runtime externo
+ *    sigue sirviendo el modelo que tenga cargado; quien resuelve ese extremo es
+ *    `QwenModelBridgeService` contra `ollamaClient.listCompletionModels`, no este repositorio.
+ *
+ * Instanciado por `ui/screens/ModelManagerScreen.kt` con `remember { ModelRepository(context) }`.
+ */
 class ModelRepository(
     private val context: Context,
     private val storage: ModelStorage = ModelStorage(context),
-    val downloadManager: ModelDownloadManager = ModelDownloadManager(storage)
+    val downloadManager: ModelDownloadManager = ModelDownloadManager(storage),
+    private val runtimeConfigStore: ModelRuntimeConfigStore = ModelRuntimeConfigStore(
+        context.applicationContext.getSharedPreferences(
+            ModelRuntimeConfigStore.PREFS_NAME,
+            Context.MODE_PRIVATE
+        )
+    )
 ) {
 
     private val _availableModels = MutableStateFlow<List<ModelDescriptor>>(emptyList())
     val availableModels: StateFlow<List<ModelDescriptor>> = _availableModels.asStateFlow()
 
-    private val _runtimeConfig = MutableStateFlow(ModelRuntimeConfig())
+    private val _runtimeConfig = MutableStateFlow(runtimeConfigStore.load())
     val runtimeConfig: StateFlow<ModelRuntimeConfig> = _runtimeConfig.asStateFlow()
 
     init {
@@ -136,6 +163,7 @@ class ModelRepository(
         downloadManager.cancelAndDeleteDownload(modelId)
         if (_runtimeConfig.value.activeModelId == modelId) {
             _runtimeConfig.update { it.copy(activeModelId = "", activeModelName = "Sin modelo activo") }
+            runtimeConfigStore.save(_runtimeConfig.value)
         }
     }
 
@@ -147,6 +175,7 @@ class ModelRepository(
                 contextLength = model.contextLength
             )
         }
+        runtimeConfigStore.save(_runtimeConfig.value)
     }
 
     fun updateRuntimeConfig(
@@ -167,5 +196,6 @@ class ModelRepository(
                 powerSavingMode = powerSavingMode
             )
         }
+        runtimeConfigStore.save(_runtimeConfig.value)
     }
 }

@@ -33,7 +33,6 @@ fun DiagnosticConsole(
     val consoleLogs by viewModel.consoleLogs.collectAsState()
     val hardware by viewModel.hardwareTelemetry.collectAsState()
     val modfile by viewModel.jarvisModfile.collectAsState()
-    val ollamaConfig by viewModel.ollamaConfig.collectAsState()
 
     var selectedCategory by remember { mutableStateOf("TODOS") }
     var commandInput by remember { mutableStateOf("") }
@@ -93,7 +92,7 @@ fun DiagnosticConsole(
                     }
 
                     Text(
-                        text = "Modelo: ${modfile.baseModel}",
+                        text = "Etiqueta del modfile: ${modfile.baseModel}",
                         fontSize = 10.sp,
                         color = TextSecondary,
                         maxLines = 1
@@ -108,10 +107,18 @@ fun DiagnosticConsole(
                 ) {
                     // Los centinelas (-1 de bateria sin sondear, 0 de RAM/CPU/tokens sin medida) no
                     // son lecturas: hay que decirlo, o la consola parece un panel de telemetria.
-                    DiagnosticChip(label = "CPU", value = if (hardware.cpuTotalJiffies > 0L) "${hardware.cpuUsagePercent}%" else "sin medir")
+                    DiagnosticChip(label = "CPU", value = if (hardware.cpuUsageMeasured) "${hardware.cpuUsagePercent}%" else "sin medir")
                     DiagnosticChip(label = "RAM", value = if (hardware.ramTotalGb > 0f) "${String.format("%.1f", hardware.ramUsedGb)} / ${String.format("%.1f", hardware.ramTotalGb)} GB" else "sin medir")
                     DiagnosticChip(label = "Velocidad", value = if (hardware.tokensPerSecond > 0f) "${hardware.tokensPerSecond} t/s" else "sin turno medido")
-                    DiagnosticChip(label = "Batería", value = if (hardware.batteryLevelPercent in 0..100) "${hardware.batteryLevelPercent}% (${hardware.batteryTemperatureC}°C)" else "sin sondeo de BatteryManager")
+                    DiagnosticChip(
+                        label = "Batería",
+                        value = when {
+                            hardware.batteryLevelPercent !in 0..100 -> "sin sondeo de BatteryManager"
+                            hardware.batteryTemperatureC >= 0f ->
+                                "${hardware.batteryLevelPercent}% (${"%.1f".format(hardware.batteryTemperatureC)}°C)"
+                            else -> "${hardware.batteryLevelPercent}% (temperatura sin medir)"
+                        }
+                    )
                 }
             }
         }
@@ -234,7 +241,7 @@ fun DiagnosticChip(label: String, value: String) {
 
 @Composable
 fun DiagnosticLogItemRow(log: ConsoleLog) {
-    val isError = log.message.contains("ERROR", ignoreCase = true) || log.message.contains("FAIL", ignoreCase = true)
+    val isError = log.esErrorReal()
     val isVoice = log.message.contains("VOICE", ignoreCase = true) || log.message.contains("STT", ignoreCase = true) || log.message.contains("TTS", ignoreCase = true)
     val isAction = log.message.contains("INTENT", ignoreCase = true) || log.message.contains("ACTION", ignoreCase = true)
 

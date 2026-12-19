@@ -2,11 +2,16 @@ package verify
 
 import android.content.Context
 import android.content.FakePrefsDisk
+import com.example.clawcode.core.storage.AesGcmSecretCodec
 import com.example.clawcode.core.storage.InMemoryOllamaConfigStore
+import com.example.clawcode.core.storage.OllamaConfigStore
 import com.example.clawcode.core.storage.PrefsOllamaConfigStore
+import com.example.clawcode.core.storage.SecretCodec
 import com.example.clawcode.data.model.OllamaConfig
 import com.example.clawcode.engine.ClawEngine
 import com.example.clawcode.engine.MobileActionEngine
+import java.security.GeneralSecurityException
+import javax.crypto.KeyGenerator
 import kotlinx.coroutines.runBlocking
 
 private var failures = 0
@@ -20,30 +25,51 @@ private const val HOST = "http://127.0.0.1:11434"
 private const val WEBHOOK = "https://api.openclaw.io/v1/whatsapp/webhook"
 private const val PREFS_NAME = "claw_ollama_config"
 
+private val persistenceKey = KeyGenerator.getInstance("AES").apply { init(128) }.generateKey()
+private val persistenceCodec = AesGcmSecretCodec(persistenceKey)
+
+private fun persistenceStore() =
+    PrefsOllamaConfigStore(FakePrefsDisk.open(PREFS_NAME), persistenceCodec)
+
 private fun lastJarvis(engine: ClawEngine) =
     engine.chatMessages.value.lastOrNull { it.sender == "JARVIS" }?.text.orEmpty()
 
 private fun logsContaining(engine: ClawEngine, needle: String) =
     engine.consoleLogs.value.filter { it.message.contains(needle) }
 
+private fun respuestaReal(text: String): Boolean =
+    text.isNotBlank() &&
+        !text.contains("[Runtime local sin respuesta]") &&
+        !text.contains("NO se procesó con ningún modelo") &&
+        !text.contains("Comprendido. He procesado tu solicitud")
+
 private fun send(engine: ClawEngine, text: String) =
     runBlocking { engine.sendChatMessage(text, null, null, MobileActionEngine(Context())) }
 
 /** Equivale a matar y relanzar la app: nuevo Context, nuevo store, mismo "disco". */
 private fun engineAfterRestart(): ClawEngine =
-    ClawEngine(configStore = PrefsOllamaConfigStore(Context()))
+    ClawEngine(configStore = persistenceStore())
 
 fun main() {
+    val liveModel = runBlocking { primerModeloLocal() }
+    val modeloPersistido = liveModel ?: "qwen2.5:0.5b"
+
     println("=== PERS-1: sin datos guardados -> valores de fábrica, load() no inventa nada ===")
     FakePrefsDisk.reset()
     run {
-        val store = PrefsOllamaConfigStore(Context())
+        val store = persistenceStore()
         val loaded = store.load()
         check("load() devuelve null en una instalación limpia", loaded == null, "load()=$loaded")
+        check("el detector acepta una respuesta real", respuestaReal("PERSISTE"), "texto=PERSISTE")
+        check("el detector rechaza la reserva estática actual",
+            !respuestaReal("Comprendido. Tu solicitud NO se procesó con ningún modelo. [Runtime local sin respuesta]"),
+            "reserva actual rechazada")
+        check("el detector rechaza la plantilla simulada anterior",
+            !respuestaReal("Comprendido. He procesado tu solicitud"), "plantilla anterior rechazada")
 
         val engine = ClawEngine(configStore = store)
         check("el motor arranca con los valores por defecto",
-            engine.ollamaConfig.value.hostUrl == "http://10.0.2.2:11434" &&
+            engine.ollamaConfig.value.hostUrl == "http://127.0.0.1:11434" &&
                     engine.ollamaConfig.value.modelName == "qwen3.5:custom-claw",
             "${engine.ollamaConfig.value.hostUrl} | ${engine.ollamaConfig.value.modelName}")
     }
@@ -51,14 +77,14 @@ fun main() {
     println()
     println("=== PERS-2: updateOllamaConfig() escribe en disco y se recupera íntegro ===")
     run {
-        val engine = ClawEngine(configStore = PrefsOllamaConfigStore(Context()))
-        engine.updateOllamaConfig(HOST, "qwen2.5:0.5b", WEBHOOK, false)
+        val engine = ClawEngine(configStore = persistenceStore())
+        engine.updateOllamaConfig(HOST, modeloPersistido, WEBHOOK, false)
 
         val onDisk = FakePrefsDisk.snapshot(PREFS_NAME)
         println("    ---- CONTENIDO PERSISTIDO ----")
         onDisk.forEach { (k, v) -> println("    $k = $v") }
         check("host guardado", onDisk["host_url"] == HOST, "${onDisk["host_url"]}")
-        check("modelo guardado", onDisk["model_name"] == "qwen2.5:0.5b", "${onDisk["model_name"]}")
+        check("modelo guardado", onDisk["model_name"] == modeloPersistido, "${onDisk["model_name"]}")
         check("webhook guardado", onDisk["openclaw_webhook_url"] == WEBHOOK, "${onDisk["openclaw_webhook_url"]}")
         check("flag local guardado", onDisk["use_on_device_litert_fallback"] == false,
             "${onDisk["use_on_device_litert_fallback"]}")
@@ -66,9 +92,9 @@ fun main() {
             !onDisk.containsKey("isConnected") && !onDisk.containsKey("is_connected"),
             "claves=${onDisk.keys}")
 
-        val reread = PrefsOllamaConfigStore(Context()).load()
+        val reread = persistenceStore().load()
         check("relectura idéntica a lo guardado",
-            reread == OllamaConfig(HOST, "qwen2.5:0.5b", WEBHOOK, false, isConnected = false),
+            reread == OllamaConfig(HOST, modeloPersistido, WEBHOOK, false, isConnected = false),
             "$reread")
         check("isConnected restaurado como false, no como el 'true' de fábrica",
             reread?.isConnected == false, "isConnected=${reread?.isConnected}")
@@ -78,41 +104,47 @@ fun main() {
     println("=== PERS-3: reinicio simulado -> el chat hace inferencia REAL sin reconfigurar nada ===")
     run {
         val engine = engineAfterRestart()
-        check("el motor reiniciado NO vuelve a 10.0.2.2",
+        check("el motor reiniciado NO vuelve al host del emulador",
             engine.ollamaConfig.value.hostUrl == HOST, engine.ollamaConfig.value.hostUrl)
         check("el motor reiniciado NO vuelve al modelo inexistente",
-            engine.ollamaConfig.value.modelName == "qwen2.5:0.5b", engine.ollamaConfig.value.modelName)
+            engine.ollamaConfig.value.modelName == modeloPersistido, engine.ollamaConfig.value.modelName)
 
-        send(engine, "Di la palabra PERSISTE y nada mas.")
-        val reply = lastJarvis(engine)
-        println("    ---- RESPUESTA DEL CHAT TRAS REINICIO ----")
-        println("    $reply")
-        check("respuesta real del modelo (sin reserva estática)",
-            reply.isNotBlank() && !reply.contains("Comprendido. He procesado tu solicitud"), "len=${reply.length}")
-        check("inferencia REAL registrada",
-            logsContaining(engine, "Inferencia REAL vía Ollama").isNotEmpty(),
-            logsContaining(engine, "Inferencia REAL vía Ollama").firstOrNull()?.message?.take(190) ?: "ninguno")
-        check("no hizo falta auto-resolver el modelo",
-            logsContaining(engine, "[MODEL_AUTORESOLVED]").isEmpty(), "ninguno")
+        if (liveModel == null) {
+            omitirLive("PERS-3-live", "sin Ollama real en $HOST")
+        } else {
+            send(engine, "Di la palabra PERSISTE y nada mas.")
+            val reply = lastJarvis(engine)
+            println("    ---- RESPUESTA DEL CHAT TRAS REINICIO ----")
+            println("    $reply")
+            check("respuesta real del modelo (sin reserva estática)",
+                respuestaReal(reply), "len=${reply.length}")
+            check("inferencia REAL registrada",
+                logsContaining(engine, "Inferencia REAL vía Ollama").isNotEmpty(),
+                logsContaining(engine, "Inferencia REAL vía Ollama").firstOrNull()?.message?.take(190) ?: "ninguno")
+            check("no hizo falta auto-resolver el modelo",
+                logsContaining(engine, "[MODEL_AUTORESOLVED]").isEmpty(), "ninguno")
+        }
     }
 
     println()
     println("=== PERS-4: la auto-resolución de modelo queda fijada para el siguiente arranque ===")
-    run {
-        val engine = ClawEngine(configStore = PrefsOllamaConfigStore(Context()))
-        engine.updateOllamaConfig(HOST, "qwen3.5:custom-claw", WEBHOOK, false)
+    if (liveModel == null) {
+        omitirLive("PERS-4", "sin Ollama real en $HOST")
+    } else run {
+        val engine = ClawEngine(configStore = persistenceStore())
+        engine.updateOllamaConfig(HOST, "modelo-inexistente-para-auto-resolver", WEBHOOK, false)
         send(engine, "Di la palabra AUTO y nada mas.")
 
         check("auto-resolución ocurrida",
             logsContaining(engine, "[MODEL_AUTORESOLVED]").isNotEmpty(),
             logsContaining(engine, "[MODEL_AUTORESOLVED]").firstOrNull()?.message?.take(160) ?: "ninguno")
-        val persistedModel = FakePrefsDisk.snapshot(PREFS_NAME)["model_name"]
+        val modeloResuelto = FakePrefsDisk.snapshot(PREFS_NAME)["model_name"]
         println("    ---- MODELO PERSISTIDO TRAS AUTO-RESOLUCIÓN ----")
-        println("    model_name = $persistedModel")
+        println("    model_name = $modeloResuelto")
         check("el modelo que sí existe queda persistido",
-            persistedModel == "qwen2.5:0.5b", "$persistedModel")
+            modeloResuelto == liveModel, "$modeloResuelto")
         check("config en memoria coherente con el disco",
-            engine.ollamaConfig.value.modelName == persistedModel, engine.ollamaConfig.value.modelName)
+            engine.ollamaConfig.value.modelName == modeloResuelto, engine.ollamaConfig.value.modelName)
 
         val restarted = engineAfterRestart()
         send(restarted, "Di la palabra SEGUNDO y nada mas.")
@@ -128,15 +160,149 @@ fun main() {
     run {
         val engine = ClawEngine()
         check("motor por defecto con valores de fábrica",
-            engine.ollamaConfig.value.hostUrl == "http://10.0.2.2:11434",
+            engine.ollamaConfig.value.hostUrl == "http://127.0.0.1:11434",
             engine.ollamaConfig.value.hostUrl)
         val memStore = InMemoryOllamaConfigStore()
-        memStore.save(OllamaConfig(HOST, "qwen2.5:0.5b", WEBHOOK, false))
+        val discoAntes = FakePrefsDisk.snapshot(PREFS_NAME)
+        val centinela = "http://127.0.0.1:11555"
+        memStore.save(OllamaConfig(centinela, "modelo-centinela", WEBHOOK, false))
+        val discoDespues = FakePrefsDisk.snapshot(PREFS_NAME)
         check("store en memoria no toca el disco",
-            FakePrefsDisk.snapshot(PREFS_NAME)["host_url"] == HOST && memStore.load()?.hostUrl == HOST,
-            "mem=${memStore.load()?.hostUrl}")
+            discoAntes == discoDespues && memStore.load()?.hostUrl == centinela,
+            "mem=${memStore.load()?.hostUrl} disco=${discoAntes == discoDespues}")
         check("store en memoria independiente por instancia",
             InMemoryOllamaConfigStore().load() == null, "load()=${InMemoryOllamaConfigStore().load()}")
+    }
+
+    println()
+    println("=== PERS-6: la API key se cifra, migra y nunca vuelve a texto plano ===")
+    run {
+        val secreto = "clave-ficticia-verificacion-114"
+        val config = OllamaConfig(
+            hostUrl = HOST,
+            modelName = modeloPersistido,
+            openClawWebhookUrl = WEBHOOK,
+            useOnDeviceLiteRTFallback = false,
+            proveedor = OllamaConfig.PROVEEDOR_OPENAI,
+            apiKey = secreto,
+            isConnected = false
+        )
+
+        FakePrefsDisk.reset()
+        check("save() confirma el cifrado", persistenceStore().save(config), "resultado=true")
+        val cifrado1 = FakePrefsDisk.snapshot(PREFS_NAME)["api_key_ciphertext"] as? String
+        check("no queda api_key en texto plano",
+            !FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key"),
+            "claves=${FakePrefsDisk.snapshot(PREFS_NAME).keys}")
+        check("el ciphertext no contiene el secreto",
+            cifrado1 != null && cifrado1 != secreto && !cifrado1.contains(secreto),
+            "ciphertext presente=${cifrado1 != null}")
+        check("la relectura recupera la API key",
+            persistenceStore().load()?.apiKey == secreto,
+            "coincide=${persistenceStore().load()?.apiKey == secreto}")
+
+        check("segundo guardado confirmado", persistenceStore().save(config), "resultado=true")
+        val cifrado2 = FakePrefsDisk.snapshot(PREFS_NAME)["api_key_ciphertext"] as? String
+        check("AES-GCM usa un IV aleatorio",
+            cifrado1 != null && cifrado2 != null && cifrado1 != cifrado2,
+            "cifrados distintos=${cifrado1 != cifrado2}")
+
+        FakePrefsDisk.reset()
+        FakePrefsDisk.open(PREFS_NAME).edit()
+            .putString("host_url", HOST)
+            .putString("model_name", modeloPersistido)
+            .putString("api_key", secreto)
+            .apply()
+        check("la migración recupera el secreto legado",
+            persistenceStore().load()?.apiKey == secreto,
+            "coincide=${persistenceStore().load()?.apiKey == secreto}")
+        check("la migración elimina api_key legado",
+            !FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key") &&
+                    FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key_ciphertext"),
+            "claves=${FakePrefsDisk.snapshot(PREFS_NAME).keys}")
+
+        FakePrefsDisk.reset()
+        persistenceStore().save(config)
+        FakePrefsDisk.open(PREFS_NAME).edit()
+            .putString("api_key_ciphertext", "corrupto")
+            .putString("api_key", "legado-que-no-debe-usarse")
+            .apply()
+        val corrupto = persistenceStore().load()
+        check("un ciphertext corrupto no cae al legado",
+            corrupto?.apiKey == "" && !FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key"),
+            "apiKey vacía=${corrupto?.apiKey == ""}; claves=${FakePrefsDisk.snapshot(PREFS_NAME).keys}")
+
+        FakePrefsDisk.reset()
+        persistenceStore().save(config)
+        val cifradoValido = FakePrefsDisk.snapshot(PREFS_NAME)["api_key_ciphertext"] as? String
+        FakePrefsDisk.open(PREFS_NAME).edit().putString("api_key", "legado-distinto").apply()
+        check("si hay ciphertext válido, manda él y se borra el legado",
+            persistenceStore().load()?.apiKey == secreto &&
+                    !FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key") &&
+                    FakePrefsDisk.snapshot(PREFS_NAME)["api_key_ciphertext"] == cifradoValido,
+            "ciphertext conservado=${FakePrefsDisk.snapshot(PREFS_NAME)["api_key_ciphertext"] == cifradoValido}")
+
+        persistenceStore().save(config.copy(apiKey = ""))
+        val borrado = FakePrefsDisk.snapshot(PREFS_NAME)
+        check("guardar una clave vacía elimina cifrado y legado",
+            !borrado.containsKey("api_key") && !borrado.containsKey("api_key_ciphertext"),
+            "claves=${borrado.keys}")
+
+        val codecFallido = object : SecretCodec {
+            override fun encrypt(value: String): String = throw GeneralSecurityException("fallo simulado")
+            override fun decrypt(value: String): String? = null
+        }
+        FakePrefsDisk.reset()
+        val storeFallido = PrefsOllamaConfigStore(FakePrefsDisk.open(PREFS_NAME), codecFallido)
+        check("save() falla cerrado si Keystore falla", !storeFallido.save(config), "resultado=false")
+        check("el fallo de cifrado no escribe ningún secreto",
+            !FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key") &&
+                    !FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key_ciphertext"),
+            "claves=${FakePrefsDisk.snapshot(PREFS_NAME).keys}")
+
+        FakePrefsDisk.open(PREFS_NAME).edit()
+            .putString("host_url", HOST)
+            .putString("api_key", secreto)
+            .apply()
+        check("si falla la migración, el legado se elimina y la clave queda vacía",
+            storeFallido.load()?.apiKey == "" &&
+                    !FakePrefsDisk.snapshot(PREFS_NAME).containsKey("api_key"),
+            "claves=${FakePrefsDisk.snapshot(PREFS_NAME).keys}")
+    }
+
+    println()
+    println("=== PERS-7: el motor no publica una configuración que no se pudo cifrar ===")
+    run {
+        val inicial = OllamaConfig(
+            hostUrl = HOST,
+            modelName = "modelo-anterior",
+            openClawWebhookUrl = WEBHOOK,
+            useOnDeviceLiteRTFallback = false,
+            proveedor = OllamaConfig.PROVEEDOR_OLLAMA,
+            apiKey = "",
+            isConnected = false
+        )
+        val storeFallido = object : OllamaConfigStore {
+            override fun load(): OllamaConfig = inicial
+            override fun save(config: OllamaConfig): Boolean = false
+        }
+        val engine = ClawEngine(configStore = storeFallido)
+        val guardado = engine.updateOllamaConfig(
+            "http://127.0.0.1:11555",
+            "modelo-nuevo",
+            WEBHOOK,
+            false,
+            OllamaConfig.PROVEEDOR_OPENAI,
+            "clave-ficticia-no-persistida"
+        )
+        check("updateOllamaConfig() devuelve false", !guardado, "resultado=$guardado")
+        check("el motor conserva la configuración anterior",
+            engine.ollamaConfig.value == inicial,
+            "host=${engine.ollamaConfig.value.hostUrl}; modelo=${engine.ollamaConfig.value.modelName}")
+        check("el error se declara sin filtrar la clave",
+            engine.consoleLogs.value.any { it.message.contains("[NO GUARDADO]") } &&
+                    engine.consoleLogs.value.none { it.message.contains("clave-ficticia-no-persistida") },
+            "logs=${engine.consoleLogs.value.size}")
     }
 
     println()

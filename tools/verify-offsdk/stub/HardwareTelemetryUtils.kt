@@ -40,6 +40,12 @@ object HardwareTelemetryUtils {
             thrown += "sondeo#$n"
             throw SecurityException("stub: $exceptionKind al consultar BatteryManager/ActivityManager")
         }
-        return previousTelemetry.copy(cpuUsagePercent = n % 30)
+        val cpuLoad = if (previousTelemetry.cpuTotalJiffies > 0L) n % 30 else previousTelemetry.cpuUsagePercent
+        return previousTelemetry.copy(
+            cpuUsagePercent = cpuLoad,
+            cpuUsageMeasured = previousTelemetry.cpuUsageMeasured || previousTelemetry.cpuTotalJiffies > 0L,
+            cpuTotalJiffies = previousTelemetry.cpuTotalJiffies + 100L,
+            cpuIdleJiffies = previousTelemetry.cpuIdleJiffies + (100L - cpuLoad)
+        )
     }
 }

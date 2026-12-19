@@ -1,6 +1,7 @@
 package verify
 
 import com.example.clawcode.core.storage.InMemoryOllamaConfigStore
+import com.example.clawcode.data.model.JarvisModfile
 import com.example.clawcode.engine.ClawEngine
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -33,6 +34,9 @@ private val RUNTIME_FALSO = listOf("LiteRT", "Qwen 3.5", "Gemma 7B", "4-bit")
 /** Fuente real de la app, sin las líneas de comentario (los literales no se tocan). */
 private fun source(rel: String): String {
     val candidates = listOf(
+        // El arnés vive a la vez versionado en el repo y copiado en la raiz del espacio de
+        // trabajo: los dos layouts son validos, y si no se prueban los dos un "FAIL" puede
+        // significar simplemente "ejecutado desde el sitio equivocado".
         "../../app/src/main/java/com/example/clawcode/$rel",
         "../app-claw-main/app/src/main/java/com/example/clawcode/$rel",
         "app-claw-main/app/src/main/java/com/example/clawcode/$rel"
@@ -163,6 +167,19 @@ fun main() {
         .find(source("data/model/Models.kt"))?.groupValues?.get(1).orEmpty()
     check("el rótulo de fábrica cae en Standard y no finge runtime",
         classify(defecto) == "Standard" && RUNTIME_FALSO.none { defecto.contains(it) }, defecto)
+    val promptModfile = JarvisModfile().systemPrompt
+    val promesasDeAccion = listOf(
+        "when the user asks to open apps, send emails",
+        "schedule meetings",
+        "create notion notes"
+    ).filter { promptModfile.contains(it) }
+    check("el system prompt ya no promete enviar, agendar ni crear contenido",
+        promesasDeAccion.isEmpty(), promesasDeAccion.joinToString().ifEmpty { "sin promesas de acción completada" })
+    check("el system prompt distingue borradores de acciones confirmadas",
+        promptModfile.contains("only open drafts, forms, or links") &&
+            promptModfile.contains("do not send emails") &&
+            promptModfile.contains("user must confirm or complete the action"),
+        "el modelo recibe el límite real de los Intents")
 
     println()
     println("=== UI-3: lo que de verdad llega al runtime al elegir cada preset ===")
@@ -213,6 +230,7 @@ fun main() {
     // negación ("no ejecuta", "ninguna ruta", "sin runtime", "[NO MEDIDO]"). Es invariante de fuente:
     // Compose no compila fuera del SDK, así que no hay comprobación visual.
     val directorio = listOf(
+        java.io.File("../../app/src/main/java/com/example/clawcode"),
         java.io.File("../app-claw-main/app/src/main/java/com/example/clawcode"),
         java.io.File("app-claw-main/app/src/main/java/com/example/clawcode")
     ).firstOrNull { it.isDirectory } ?: error("no se encuentra el árbol de la app")
@@ -302,5 +320,136 @@ fun main() {
         "cuando / cuando falla / sin motor")
 
     println()
-    println(if (failures == 0) "RESULTADO UI-CAPACIDADES: 0 FAIL" else "RESULTADO UI-CAPACIDADES: $failures FAIL")
+    println("=== UI-8: el indicador de espera consume el estado real, no un texto fijo ===")
+    val chat = source("ui/screens/JarvisChatScreen.kt")
+    check("la pantalla se suscribe a chatAwaitingRuntime del ViewModel",
+        chat.contains("viewModel.chatAwaitingRuntime.collectAsState()"),
+        "collectAsState sobre el espejo del motor")
+    check("el item de espera usa el texto del estado y tiene un testTag estable",
+        chat.contains("val awaiting = awaitingRuntime") && chat.contains("if (awaiting != null)") &&
+            chat.contains("text = awaiting") && chat.contains("testTag(\"chat_awaiting_runtime\")"),
+        "espera real + chat_awaiting_runtime")
+    check("no se confunde la preferencia local con el transporte HTTP",
+        activity.contains("if (ollamaConfig.useOnDeviceLiteRTFallback) \"PREFERENCIA LOCAL SIN RUNTIME\" else \"RUNTIME HTTP\"") &&
+            panel.contains("if (ollamaConfig.useOnDeviceLiteRTFallback) \"SIN RUNTIME\" else \"HTTP\""),
+        "las dos derivaciones declaradas, sin SAFE MODE (Local)")
+
+    // UI-9: ningun hash escrito a mano. ModelManagerScreen llevaba `sha256 = "f3a2b..."` en un
+    // descriptor que se pasaba al puente, con 1,94 GB de tamano inventado en el mismo literal.
+    val raizApp = listOf(
+        java.io.File("../../app/src/main/java/com/example/clawcode"),
+        java.io.File("../app-claw-main/app/src/main/java/com/example/clawcode"),
+        java.io.File("app-claw-main/app/src/main/java/com/example/clawcode")
+    ).firstOrNull { it.isDirectory } ?: error("no se encuentra el arbol de la app")
+    val patronHash = Regex("sha256\\s*=\\s*\"([^\"]*)\"")
+    val hex64 = Regex("^[0-9a-fA-F]{64}$")
+    val hashesInventados = mutableListOf<String>()
+    var ficherosLeidos = 0
+    raizApp.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+        ficherosLeidos++
+        patronHash.findAll(f.readText()).forEach { m ->
+            val v = m.groupValues[1]
+            if (v.isNotEmpty() && !hex64.matches(v)) hashesInventados.add("${f.name}:$v")
+        }
+    }
+    check("UI-9 ningún sha256 del código es un valor inventado",
+        hashesInventados.isEmpty() && ficherosLeidos >= 40,
+        "ficheros=$ficherosLeidos inventados=${hashesInventados.take(3)}")
+
+    println()
+    println("=== UI-10: la pantalla de modelos no presenta preferencias como runtime en uso ===")
+    val modelManager = source("ui/screens/ModelManagerScreen.kt")
+    val mentirasDeRotulo = listOf(
+        "\"EN USO\"",
+        "\"Activar Modelo\"",
+        "\"Cargando Tensores",
+        "\"Modelo Listo",
+        "\"Descargar Memoria\"",
+        "\"MODELO ACTIVO ACTUALMENTE\"",
+        "\"Ajustes de inferencia GGUF guardados\"",
+        "\"Guardar Parámetros GGUF\""
+    )
+    val rotulosViejos = mentirasDeRotulo.filter { modelManager.contains(it) }
+    check("UI-10a ningún rótulo presenta la preferencia GGUF como runtime activo",
+        rotulosViejos.isEmpty(),
+        if (rotulosViejos.isEmpty()) "cero rótulos falsos" else rotulosViejos.joinToString(" | "))
+    check("UI-10b el modelo se presenta como preferencia guardada y el puente como verificación HTTP",
+        modelManager.contains("PREFERENCIA GGUF GUARDADA") &&
+            modelManager.contains("Guardar Preferencia") &&
+            modelManager.contains("Puente de verificación e inferencia HTTP") &&
+            modelManager.contains("Descargar del runtime"),
+        "preferencia + verificación + descarga real")
+    check("UI-10c el error de integridad de la descarga se pinta en la tarjeta",
+        modelManager.contains("progress?.errorMessage") && modelManager.contains("avisoIntegridad"),
+        "el aviso SHA-256 llega a la tarjeta")
+    check("UI-10d los tokens de memoria se rotulan como estimados, no como reales",
+        motor.contains("Tokens estimados") && !motor.contains("Tokens reales"),
+        "conteo declarado como estimación")
+
+    println()
+    println("=== UI-11: las tareas tienen un ejecutor real y su marca manual lo dice ===")
+    val tasksScreen = source("ui/screens/TasksScreen.kt")
+    check("UI-11a la tarjeta ofrece «Ejecutar» y llama al ejecutor del motor",
+        tasksScreen.contains("\"Ejecutar\"") && tasksScreen.contains("viewModel.runTask(task.id)"),
+        "botón conectado a runTask")
+    check("UI-11b la marca manual se rotula como manual, no como resultado",
+        tasksScreen.contains("Marcar completada a mano") && tasksScreen.contains("viewModel.completeTask(task.id)"),
+        "rótulo explícito")
+    check("UI-11c el motor ya no declara que no hay ejecutor",
+        !motor.contains("[SIN EJECUTOR]") && motor.contains("suspend fun runTask(taskId"),
+        "ejecutor cableado en el motor")
+
+    println()
+    println("=== UI-12: los avisos corregidos no vuelven a prometer capacidad inexistente ===")
+    val unified = source("ui/screens/UnifiedConsoleScreen.kt")
+    val diagnostic = source("ui/screens/DiagnosticConsole.kt")
+    val theme = source("ui/theme/Theme.kt")
+    val performance = source("ui/screens/SystemPerformanceReportScreen.kt")
+    val mainActivitySource = source("MainActivity.kt")
+    val modfileSource = source("ui/screens/ConfigModfileScreen.kt")
+    check("UI-12a la alerta térmica no afirma un freno que no existe",
+        !theme.contains("FRENO TÉRMICO ACTIVO") && theme.contains("NO LIMITA LA EJECUCIÓN"),
+        "alerta sin capacidad fingida")
+    check("UI-12b /bridge test describe una sonda real, no un webhook",
+        unified.contains("Sondear un turno real contra el runtime configurado") &&
+            !unified.contains("Simular webhook entrante de WhatsApp"),
+        "descripción del comando")
+    check("UI-12c consola y diagnóstico comparten esErrorReal",
+        unified.contains("consoleLogs.count { it.esErrorReal() }") &&
+            diagnostic.contains("val isError = log.esErrorReal()"),
+        "criterio único de fallos")
+    val cpuMetric = performance.substringAfter("label = \"Carga CPU\"", "")
+        .substringBefore("MetricMiniBox(")
+    check("UI-12d el bloque de CPU distingue cero medido de ausencia de delta",
+        cpuMetric.contains("if (hardware.cpuUsageMeasured)") &&
+            cpuMetric.contains("else \"sin medir\""),
+        "centinela cpuUsageMeasured en Carga CPU")
+    check("UI-12e un throughput cero no prueba que no se envió ningún turno",
+        performance.contains("Throughput del último turno:") &&
+            performance.contains("un 0 no prueba que no se haya enviado ningún turno"),
+        "centinela de throughput")
+    check("UI-12f el registro de cierres puede desplazarse",
+        performance.contains("crashLogsScrollState") &&
+            performance.contains(".verticalScroll(crashLogsScrollState)"),
+        "scroll del registro")
+    check("UI-12g el diagnóstico rotula el modfile y la temperatura ausente",
+        diagnostic.contains("Etiqueta del modfile: \${modfile.baseModel}") &&
+            diagnostic.contains("temperatura sin medir") && !diagnostic.contains("-1°C"),
+        "sin modelo ficticio ni -1°C")
+    check("UI-12h el drawer se desplaza y el borrado informa su resultado",
+        mainActivitySource.contains(".verticalScroll(rememberScrollState())") &&
+            mainActivitySource.contains("No se borró la conversación: hay una inferencia en curso o no está disponible."),
+        "drawer y feedback de borrado")
+    check("UI-12i el modfile declara su vida en memoria del proceso",
+        modfileSource.contains("sólo en memoria del proceso") &&
+            modfileSource.contains("se pierden al reiniciar la app"),
+        "persistencia declarada con honestidad")
+
+    println()
+    if (failures == 0) {
+        println("RESULTADO UI-CAPACIDADES: 0 FAIL")
+    } else {
+        println("RESULTADO UI-CAPACIDADES: $failures FAIL")
+        kotlin.system.exitProcess(1)
+    }
 }

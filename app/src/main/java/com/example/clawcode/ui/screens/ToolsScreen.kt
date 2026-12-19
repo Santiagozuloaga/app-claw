@@ -35,9 +35,8 @@ fun ToolsScreen(
         if (selectedCategory == null) tools else tools.filter { it.category.equals(selectedCategory, ignoreCase = true) }
     }
 
-    // Estado REAL de una herramienta: `verificarEstadosApps()` sólo sondea paquetes instalados y si
-    // el token salió del placeholder. Cualquier herramienta sin entrada aquí devuelve `null`, que se
-    // lee como "sin verificar"; antes el `else` afirmaba "Verificada y Activa" sin ninguna sonda.
+    // Estado local de una herramienta: `verificarEstadosApps()` sólo sondea paquetes instalados y si
+    // el token salió del placeholder. La presencia de un token no acredita una conexión.
     fun estadoHerramienta(tool: McpTool): String? {
         val estados = appConnector.verificarEstadosApps()
         return when {
@@ -50,12 +49,9 @@ fun ToolsScreen(
         }
     }
 
-    // Un interruptor activado no es una conexión. Sólo cuenta lo que la sonda anterior confirmó.
+    // Un interruptor activado o un token almacenado no son una conexión verificada.
     val verificadasPositivas = remember(tools) {
-        tools.count { tool ->
-            val estado = estadoHerramienta(tool)
-            estado != null && (estado == "Verificada (Instalada)" || estado == "Token propio configurado")
-        }
+        tools.count { estadoHerramienta(it) == "Verificada (Instalada)" }
     }
     val interruptoresActivados = tools.count { it.isEnabled }
 
@@ -77,7 +73,7 @@ fun ToolsScreen(
                     // Verde sólo cuando la sonda confirmó; ámbar para todo lo demás (incl. sin medir).
                     Text(
                         estadoActual,
-                        color = if (estadoActual == "Verificada (Instalada)" || estadoActual == "Token propio configurado") NeonTeal else NeonAmber,
+                        color = if (estadoActual == "Verificada (Instalada)") NeonTeal else NeonAmber,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -112,8 +108,8 @@ fun ToolsScreen(
                 )
                 Text(
                     // El interruptor es sólo una preferencia guardada: no afirma conexiones.
-                    text = "$verificadasPositivas de ${tools.size} con estado verificado por la app " +
-                            "(el resto: sin verificar) · $interruptoresActivados interruptores activados (preferencia guardada)",
+                    text = "$verificadasPositivas de ${tools.size} con app instalada verificada " +
+                            "(el resto no acredita conexión) · $interruptoresActivados interruptores activados (preferencia guardada)",
                     style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
                 )
             }

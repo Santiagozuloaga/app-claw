@@ -13,7 +13,6 @@ import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,7 +32,8 @@ fun TasksScreen(viewModel: ClawViewModel) {
     val palette = LocalDynamicThemePalette.current
 
     var selectedTab by remember { mutableStateOf(0) }
-    val tabs = listOf("En Progreso", "Pendientes", "Completadas")
+    // La tercera pestaña mezcla COMPLETED y ERROR, así que "Completadas" contaba también los fallos.
+    val tabs = listOf("En Progreso", "Pendientes", "Cerradas")
     
     var showAddTaskDialog by remember { mutableStateOf(false) }
 
@@ -58,15 +58,7 @@ fun TasksScreen(viewModel: ClawViewModel) {
             TabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = palette.background,
-                contentColor = palette.primary,
-                indicator = { tabPositions ->
-                    if (selectedTab < tabPositions.size) {
-                        TabRowDefaults.Indicator(
-                            Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                            color = palette.primary
-                        )
-                    }
-                }
+                contentColor = palette.primary
             ) {
                 tabs.forEachIndexed { index, title ->
                     Tab(
@@ -103,7 +95,12 @@ fun TasksScreen(viewModel: ClawViewModel) {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(filteredTasks) { task ->
-                        TaskCard(task, palette)
+                        TaskCard(
+                            task = task,
+                            palette = palette,
+                            onRun = { viewModel.runTask(task.id) },
+                            onMarkDone = { viewModel.completeTask(task.id) }
+                        )
                     }
                 }
             }
@@ -165,7 +162,12 @@ fun TasksScreen(viewModel: ClawViewModel) {
 }
 
 @Composable
-fun TaskCard(task: AgentTask, palette: DynamicThemePalette) {
+fun TaskCard(
+    task: AgentTask,
+    palette: DynamicThemePalette,
+    onRun: () -> Unit,
+    onMarkDone: () -> Unit
+) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -224,6 +226,36 @@ fun TaskCard(task: AgentTask, palette: DynamicThemePalette) {
                     color = palette.primary,
                     trackColor = palette.primary.copy(alpha = 0.15f)
                 )
+            }
+
+            if (task.status == TaskStatus.PENDING || task.status == TaskStatus.ERROR) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onRun,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.Black),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Ejecutar", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onMarkDone,
+                        shape = RoundedCornerShape(8.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        // «Marcar completada» es una marca manual: no ejecutó nada y no guardó
+                        // artefactos. El rótulo lo dice para que no se lea como un resultado.
+                        Text("Marcar completada a mano", fontSize = 11.sp, color = TextMuted)
+                    }
+                }
             }
         }
     }

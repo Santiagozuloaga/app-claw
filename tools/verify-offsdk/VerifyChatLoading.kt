@@ -351,7 +351,22 @@ fun main() = runBlocking {
     check("un envío con archivo adjunto pero texto en blanco sí llega al modelo",
         conArchivo.chatCalls.size == 1 && lastJarvis(engineArchivo).contains(REPLIES),
         "peticiones=${conArchivo.chatCalls.size} respuesta=${lastJarvis(engineArchivo).take(40)}")
-    vacio.stop(); conArchivo.stop()
+    val adjuntoFallido = SlowOllama(0, mode = "http500")
+    val engineAdjuntoFallido = newEngine(adjuntoFallido)
+    engineAdjuntoFallido.sendChatMessage(
+        "resume este archivo",
+        attachedFileName = "informe.pdf",
+        mobileActionEngine = MobileActionEngine(Context())
+    )
+    val reservaAdjunto = lastJarvis(engineAdjuntoFallido)
+    check("un adjunto con runtime caído no afirma análisis de contenido",
+        !reservaAdjunto.contains("He analizado el archivo"),
+        reservaAdjunto.take(160))
+    check("la reserva declara que sólo llegó el nombre del adjunto",
+        reservaAdjunto.contains("Sólo se recibió el NOMBRE de 'informe.pdf'") &&
+                reservaAdjunto.contains("no abre ni analiza el contenido"),
+        reservaAdjunto.take(200))
+    vacio.stop(); conArchivo.stop(); adjuntoFallido.stop()
 
     println()
     println("=== CL-9: dos envíos casi simultáneos se serializan ===")
@@ -381,8 +396,10 @@ fun main() = runBlocking {
     println()
     println("=== CL-10: invariantes de estado compartido en el motor (sobre la fuente real) ===")
     val fuenteMotor = java.io.File(
-        "../app-claw-main/app/src/main/java/com/example/clawcode/engine/ClawEngine.kt"
-    ).readText()
+        "../../app/src/main/java/com/example/clawcode/engine/ClawEngine.kt"
+    ).takeIf { it.isFile }?.readText()
+        ?: java.io.File("../app-claw-main/app/src/main/java/com/example/clawcode/engine/ClawEngine.kt")
+            .readText()
     check("el formateo de hora no comparte un SimpleDateFormat entre hilos",
         Regex("""= SimpleDateFormat\(""").findAll(fuenteMotor).count() == 1 &&
                 fuenteMotor.contains("ThreadLocal<SimpleDateFormat>") &&

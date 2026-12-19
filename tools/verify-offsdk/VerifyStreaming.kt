@@ -12,12 +12,16 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -47,7 +51,10 @@ private const val FULL_TEXT = "Hola, esto llega troceado"
 private class StreamOllama(
     private val deltas: List<String>,
     private val gapMs: Long,
-    private val truncateBeforeTerminal: Boolean = false
+    private val truncateBeforeTerminal: Boolean = false,
+    private val afterDelta: List<CountDownLatch> = emptyList(),
+    private val incluirMetricas: Boolean = true,
+    private val incluirDuracion: Boolean = true
 ) {
     val chatBodies = Collections.synchronizedList(mutableListOf<String>())
 
@@ -71,17 +78,21 @@ private class StreamOllama(
             exchange.responseHeaders.add("Content-Type", "application/x-ndjson")
             exchange.sendResponseHeaders(200, 0)
             exchange.responseBody.use { out ->
-                deltas.forEach { delta ->
+                deltas.forEachIndexed { index, delta ->
                     val chunk = """{"model":"$MODEL","message":{"role":"assistant","content":"$delta"},"done":false}"""
                     out.write((chunk + "\n").toByteArray())
                     out.flush()
+                    afterDelta.getOrNull(index)?.await()
                     Thread.sleep(gapMs)
                 }
                 if (!truncateBeforeTerminal) {
                     // El chunk terminal es el único que trae las métricas reales del turno.
+                    val metricas = buildList {
+                        if (incluirMetricas) add("\"eval_count\":${deltas.size}")
+                        if (incluirDuracion) add("\"eval_duration\":${deltas.size * 1_000_000L}")
+                    }.joinToString(",", prefix = ",")
                     val terminal = """{"model":"$MODEL","message":{"role":"assistant","content":""},""" +
-                            """"done":true,"done_reason":"stop","prompt_eval_count":33,""" +
-                            """"eval_count":${deltas.size},"eval_duration":${deltas.size * 1_000_000L}}"""
+                            """"done":true,"done_reason":"stop","prompt_eval_count":33""" + metricas + "}"
                     out.write((terminal + "\n").toByteArray())
                     out.flush()
                 }
@@ -137,14 +148,36 @@ fun main() = runBlocking {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     println("=== ST-1: el cliente consume NDJSON y entrega cada delta al llegar ===")
-    val fake = StreamOllama(DELTAS, gapMs = 120)
+    // Cada delta bloquea el siguiente hasta que el callback lo observe: si el cliente acumula
+    // deltas y los entrega al cierre, la primera compuerta caduca y la aserción falla.
+    val releaseRest = List(DELTAS.size) { CountDownLatch(1) }
+    val deltaSeen = List(DELTAS.size) { CountDownLatch(1) }
+    val fake = StreamOllama(DELTAS, gapMs = 120, afterDelta = releaseRest)
     val received = Collections.synchronizedList(mutableListOf<String>())
     val arrivalMs = Collections.synchronizedList(mutableListOf<Long>())
     val callStartedAt = System.currentTimeMillis()
-    val reply = OllamaClient().chat(requestFor(fake.baseUrl)) { delta ->
-        received.add(delta)
-        arrivalMs.add(System.currentTimeMillis() - callStartedAt)
-    }.getOrThrow()
+    val call = scope.async(Dispatchers.IO) {
+        OllamaClient().chat(requestFor(fake.baseUrl)) { delta ->
+            received.add(delta)
+            arrivalMs.add(System.currentTimeMillis() - callStartedAt)
+            val index = received.size - 1
+            if (index in deltaSeen.indices) {
+                deltaSeen[index].countDown()
+                releaseRest[index].countDown()
+            }
+        }
+    }
+    val observedBeforeNext = mutableListOf<Boolean>()
+    for (seen in deltaSeen) {
+        val observed = seen.await(10, TimeUnit.SECONDS)
+        observedBeforeNext.add(observed)
+        if (!observed) {
+            releaseRest.forEach { it.countDown() }
+            break
+        }
+    }
+    releaseRest.forEach { it.countDown() }
+    val reply = call.await().getOrThrow()
     val totalLatency = reply.latencyMs
     delay(50)
 
@@ -156,8 +189,8 @@ fun main() = runBlocking {
         "chars=${fake.chatBodies.firstOrNull().orEmpty().length}")
     check("llegan los 5 deltas, en orden y sin doblar", received.toList() == DELTAS, received.joinToString("|"))
     check("el cuerpo llega de forma incremental, no volcado al cierre",
-        arrivalMs.last() - arrivalMs.first() >= 3 * 120 && arrivalMs.size == DELTAS.size,
-        "primer=${arrivalMs.first()} ultimo=${arrivalMs.last()} deltas=${arrivalMs.size}")
+        observedBeforeNext.size == DELTAS.size && observedBeforeNext.all { it } && arrivalMs.size == DELTAS.size,
+        "observados=${observedBeforeNext.joinToString(",")} primero=${arrivalMs.firstOrNull()} deltas=${arrivalMs.size}")
     check("el texto final es la concatenación exacta de los deltas",
         reply.text == FULL_TEXT, "texto='${reply.text}' esperado='$FULL_TEXT'")
     check("las métricas salen del chunk terminal",
@@ -250,19 +283,52 @@ fun main() = runBlocking {
         engine2.ollamaConfig.value.isConnected.toString())
     cut2.stop()
 
+    println("=== ST-11: sin eval_count los deltas no se convierten en tokens medidos ===")
+    val sinMetricas = StreamOllama(DELTAS, gapMs = 5, incluirMetricas = false, incluirDuracion = true)
+    val recibidosSinMetricas = mutableListOf<String>()
+    val replySinMetricas = OllamaClient().chat(requestFor(sinMetricas.baseUrl)) { recibidosSinMetricas += it }.getOrThrow()
+    check("ST-11a el texto completo sigue llegando por los deltas", replySinMetricas.text == FULL_TEXT && recibidosSinMetricas == DELTAS, "deltas=${recibidosSinMetricas.size}")
+    check("ST-11b sin eval_count los tokens de salida quedan sin medir", replySinMetricas.completionTokens == 0, "tokens=${replySinMetricas.completionTokens} deltas=${DELTAS.size}")
+    check("ST-11c con duración pero sin tokens los tokens/s quedan sin medir", replySinMetricas.tokensPerSecond == 0f, "tps=${replySinMetricas.tokensPerSecond}")
+    val engineSinMetricas = engineAt(sinMetricas.baseUrl)
+    engineSinMetricas.sendChatMessage("turno sin métricas", null, null, MobileActionEngine(Context()))
+    check("ST-11d la telemetría del motor tampoco fabrica tokens/s", engineSinMetricas.hardwareTelemetry.value.tokensPerSecond == 0f, "tps=${engineSinMetricas.hardwareTelemetry.value.tokensPerSecond}")
+    val logSinMetricas = engineSinMetricas.consoleLogs.value.lastOrNull {
+        it.message.contains("[MODEL_RESPONSE_GENERATED]")
+    }?.message.orEmpty()
+    engineSinMetricas.sendConsolePrompt("/sys status")
+    val estadoSinMetricas = engineSinMetricas.consoleLogs.value.last().message
+    check("ST-11e /sys status y el log de inferencia declaran tokens/s sin medir",
+        estadoSinMetricas.contains("Throughput medido: sin medir") &&
+            logSinMetricas.contains("tokens=sin medir") && logSinMetricas.contains("sin medir") &&
+            !estadoSinMetricas.contains("0,00") && !logSinMetricas.contains("0,00 t/s"),
+        "estado=${estadoSinMetricas.lineSequence().firstOrNull { it.contains("Throughput") }} log=$logSinMetricas")
+    engineSinMetricas.sendConsolePrompt("/bridge")
+    val puenteSinMetricas = engineSinMetricas.consoleLogs.value.last().message
+    check("ST-11f /bridge no afirma que no hubo turno cuando el turno no informó tokens/s",
+        puenteSinMetricas.contains("sin medir todavía: el runtime no informó tokens/s") &&
+            !puenteSinMetricas.contains("ningún turno ha consultado"),
+        puenteSinMetricas.take(220))
+    engineSinMetricas.sendConsolePrompt("/diag")
+    val diagSinMetricas = engineSinMetricas.consoleLogs.value.last().message
+    check("ST-11g /diag tampoco convierte la ausencia de métricas en 'ningún turno'",
+        diagSinMetricas.contains("Última inferencia: sin medir") &&
+            !diagSinMetricas.contains("ninguna todavía"),
+        diagSinMetricas.lineSequence().firstOrNull { it.contains("Última inferencia") }.orEmpty())
+    sinMetricas.stop()
+
     println("=== ST-6: contra el Ollama real el texto llega token a token ===")
     val realHost = "http://127.0.0.1:11434"
-    val realModel = runCatching { OllamaClient(2, 5).listCompletionModels(realHost).getOrThrow() }
-        .getOrNull()?.firstOrNull { !it.isCloudStub }
+    val realModel = primerModeloLocal(realHost)
     if (realModel == null) {
-        check("hay un Ollama real contra el que medir el stream", false, "sin runtime en $realHost")
+        omitirLive("ST-6", "sin Ollama real en $realHost")
     } else {
         val realDeltas = Collections.synchronizedList(mutableListOf<String>())
         val realStamps = Collections.synchronizedList(mutableListOf<Long>())
         val realStartedAt = System.currentTimeMillis()
         val realReply = OllamaClient().chat(
             requestFor(realHost).copy(
-                model = realModel.name,
+                model = realModel,
                 userText = "Enumera en una frase larga diez colores y describe brevemente cada uno."
             )
         ) { delta ->
@@ -359,10 +425,10 @@ fun main() = runBlocking {
 
     println("=== ST-9: la burbuja crece a través del ViewModel con el Ollama real ===")
     if (realModel == null) {
-        check("hay runtime real para medir el camino completo", false, "sin Ollama en 127.0.0.1:11434")
+        omitirLive("ST-9", "sin Ollama real en $realHost")
     } else {
         val vm = com.example.clawcode.viewmodel.ClawViewModel(android.app.Application())
-        vm.engine.updateOllamaConfig(realHost, realModel.name, WEBHOOK, false)
+        vm.engine.updateOllamaConfig(realHost, realModel, WEBHOOK, false)
         val growth = Collections.synchronizedList(mutableListOf<Int>())
         val baselineIds = Collections.synchronizedSet(mutableSetOf<String>())
         val watchingVm = AtomicBoolean(true)
@@ -422,6 +488,50 @@ fun main() = runBlocking {
             "t/s=${vm.engine.hardwareTelemetry.value.tokensPerSecond}")
         vm.viewModelScope.cancel()
     }
+
+    println("=== ST-10: cancelar DESPUÉS del primer delta retira la burbuja parcial y apaga la espera ===")
+    val releaseSecond = CountDownLatch(1)
+    val fake10 = StreamOllama(
+        listOf("PRIMERO-DELTA", "RESTO-NO-DEBE-QUEDAR"),
+        gapMs = 0,
+        afterDelta = listOf(releaseSecond)
+    )
+    val engine10 = engineAt(fake10.baseUrl)
+    val idsAntes10 = engine10.chatMessages.value.map { it.id }.toSet()
+    val jarvisAntes10 = engine10.chatMessages.value.count { it.sender == "JARVIS" }
+    val turno10 = scope.launch {
+        engine10.sendChatMessage("cancela tras el primer token", null, null, MobileActionEngine(Context()))
+    }
+    var espera10 = 0L
+    while (espera10 < 10_000 && engine10.chatMessages.value.none {
+            it.id !in idsAntes10 && it.sender == "JARVIS" && it.text == "PRIMERO-DELTA"
+        }) {
+        delay(10)
+        espera10 += 10
+    }
+    val parcial10 = engine10.chatMessages.value.firstOrNull {
+        it.id !in idsAntes10 && it.sender == "JARVIS" && it.text == "PRIMERO-DELTA"
+    }
+    val esperandoAlCancelar = engine10.chatAwaitingRuntime.value
+    check("el stream publicó el primer delta antes de cancelar",
+        parcial10 != null && esperandoAlCancelar != null,
+        "parcial=${parcial10?.text} espera='$esperandoAlCancelar' ms=$espera10")
+    turno10.cancel()
+    releaseSecond.countDown()
+    turno10.cancelAndJoin()
+    check("la cancelación se propaga al Job que envió el turno",
+        turno10.isCancelled, "isCancelled=${turno10.isCancelled}")
+    check("el estado de espera se apaga tras cancelar con texto ya publicado",
+        engine10.chatAwaitingRuntime.value == null, "${engine10.chatAwaitingRuntime.value}")
+    check("la burbuja parcial desaparece: no queda un fantasma a medio escribir",
+        engine10.chatMessages.value.none { it.id !in idsAntes10 && it.sender == "JARVIS" },
+        "JARVIS nuevos=${engine10.chatMessages.value.count { it.id !in idsAntes10 && it.sender == "JARVIS" }}")
+    check("el turno del usuario permanece, pero no se inventa respuesta ni reserva",
+        engine10.chatMessages.value.count { it.id !in idsAntes10 && it.sender == "USER" } == 1 &&
+            engine10.chatMessages.value.count { it.sender == "JARVIS" } == jarvisAntes10 &&
+            engine10.consoleLogs.value.none { it.message.contains("[MODEL_INFERENCE_FALLBACK]") },
+        "usuario=${engine10.chatMessages.value.count { it.sender == "USER" }} JARVIS=${engine10.chatMessages.value.count { it.sender == "JARVIS" }}")
+    fake10.stop()
 
     scope.cancel()
     println()

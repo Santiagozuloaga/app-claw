@@ -13,8 +13,37 @@ private fun check(name: String, condition: Boolean, detail: String) {
     else { failures++; println("  FAIL  $name -> $detail") }
 }
 
-private val ROOT = File(System.getProperty("claw.repo")
-    ?: "C:/Users/Admin/Documents/Qoder/2026-10-11/4f98c400/app-claw-main")
+// ---------------------------------------------------------------------------------
+// Árbol validado: tiene que ser el MISMO que compila compile.sh y que se empaqueta
+// en el APK. Antes este arnés leía, por ruta absoluta, una copia antigua del árbol
+// de trabajo: su PASS describía un manifiesto que ya no es el que se distribuye.
+// La raíz se resuelve desde la ubicación de esta propia clase (independiente del
+// directorio desde el que se ejecute) y se imprime en la salida, de modo que cada
+// PASS dice sobre qué árbol se midió.
+// ---------------------------------------------------------------------------------
+private tailrec fun subeBuscando(manifiesto: String, desde: File?, profundidad: Int): File? {
+    if (desde == null || profundidad > 6) return null
+    if (File(desde, manifiesto).isFile) return desde
+    return subeBuscando(manifiesto, desde.parentFile, profundidad + 1)
+}
+
+private fun raizArbolVersionado(): File? {
+    val salida = try {
+        File(Class.forName("verify.VerifyNetSecKt").protectionDomain.codeSource.location.toURI())
+    } catch (_: Exception) {
+        null
+    }
+    return subeBuscando("app/src/main/AndroidManifest.xml", salida, 0)
+}
+
+private val RAIZ_CANDIDATOS = listOf("../../", "../app-claw-main/", "app-claw-main/", "")
+
+private val ROOT: File = File(System.getProperty("claw.repo") ?: "")
+    .takeIf { it.isDirectory && File(it, "app/src/main/AndroidManifest.xml").isFile }
+    ?: raizArbolVersionado()
+    ?: RAIZ_CANDIDATOS.map { File(it) }.firstOrNull { File(it, "app/src/main/AndroidManifest.xml").isFile }
+    ?: File(System.getProperty("user.dir"))
+
 private val SRC = File(ROOT, "app/src/main/java/com/example/clawcode")
 private val MANIFEST = File(ROOT, "app/src/main/AndroidManifest.xml")
 private val NETSEC = File(ROOT, "app/src/main/res/xml/network_security_config.xml")
@@ -61,6 +90,9 @@ private val LOCAL_HOSTS = setOf("localhost", "ip6-localhost", "127.0.0.1", "[::1
 
 fun main() {
     println("=== NETSEC-1: Android bloquea el HTTP en claro; la config debe autorizar el runtime local ===")
+    println("    arbol validado: ${ROOT.path}")
+    check("el arbol validado es el versionado del repo (el que compila compile.sh)",
+        File(ROOT, "tools/verify-offsdk").isDirectory, ROOT.path)
     check("existe network_security_config.xml", NETSEC.isFile, NETSEC.path)
     check("existe AndroidManifest.xml", MANIFEST.isFile, MANIFEST.path)
     if (!NETSEC.isFile || !MANIFEST.isFile) { println("\nRESULTADO NETSEC: $failures FAIL"); return }
@@ -90,7 +122,7 @@ fun main() {
 
     val literals = literalRuntimeHosts()
     println("    hosts de runtime literalmente presentes en las fuentes: ${literals.sorted()}")
-    check("se encontró el host de descubrimiento 127.0.0.1", "127.0.0.1" in literals, "$literals")
+    check("se encontró el host de fábrica 127.0.0.1 en las fuentes", "127.0.0.1" in literals, "$literals")
     literals.filter { it in LOCAL_HOSTS }.forEach { h ->
         check("'$h' autorizado para HTTP en claro", h in allowed,
             if (h in allowed) "cubierto" else "NO cubierto -> IOException en dispositivo")
